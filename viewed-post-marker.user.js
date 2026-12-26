@@ -2,7 +2,7 @@
 // @name         [Instagram] Viewed Post Marker
 // @namespace    https://github.com/myouisaur/Instagram
 // @icon         https://www.instagram.com/favicon.ico
-// @version      9.9
+// @version      10.0
 // @description  Mark Instagram posts as viewed with silent cross-device sync, and hide viewed posts or Reels from profile grids with a tap.
 // @author       Xiv
 // @match        *://*.instagram.com/*
@@ -114,7 +114,6 @@
         TIMING: {
             ROUTE_RESCAN_MS: [150, 400, 800],
             AUTOLOAD_DELAY_MS: 500,
-            WAIT_NOTICE_LINGER_MS: 3000,
             AUTOLOAD_HOP_RESTORE_MS: 180,
             RESIZE_DEBOUNCE_MS: 200,
             BADGE_POP_MS: 360,
@@ -139,7 +138,6 @@
             RUNWAY_VH: 250,                       // temporary scroll room (in vh) while everything loaded is hidden
             REFLOW_MAX_CELLS: 300,                // cap on posts animated per reflow
             CAPTION_RESERVE_CHARS: 10,            // caption width kept free from the start ("999 hidden"), so the pill never resizes
-            AUTOLOAD_NOTICE_AFTER_NUDGES: 3,
             AUTOLOAD_MAX_BACKGROUND_NUDGES: 60,   // stop trying in a hidden tab after N attempts; resumes when the tab returns
             TOP_BAR_MAX_HEIGHT_RATIO: 0.16        // a fixed bar taller than this share of the screen is not a header
         },
@@ -228,8 +226,6 @@
         TEXT: {
             PILL_ON: 'On',
             PILL_OFF: 'Off',
-            PAUSED: 'Paused: lots of hidden posts in a row.',
-            WAITING_FOR_TAB: 'Paused: bring this window into view to keep loading.',
             RESUME: 'Resume',
             CAPTION_SHOWN: 'All shown',
             CAPTION_NONE: 'None hidden',
@@ -1421,7 +1417,6 @@
         let lastUrl = '';
         let profilePath = '';
         let postOverlayOpen = false;
-        let waitNoticeTimer = null;
         let scanQueued = false;
         let warnedRowFallback = false;
         let resizeTimer = null;
@@ -1435,7 +1430,6 @@
             hiddenOnlyBatches: 0,
             nudged: false,
             paused: false,
-            waitingForTab: false,
             runway: false,
             backgroundNudges: 0
         };
@@ -1708,7 +1702,6 @@
             autoLoad.hiddenOnlyBatches = 0;
             autoLoad.nudged = false;
             autoLoad.paused = false;
-            autoLoad.waitingForTab = false;
             autoLoad.backgroundNudges = 0;
         };
 
@@ -1796,11 +1789,6 @@
                 setRunway(true);
                 scheduleAutoLoad();
                 return;
-            }
-
-            if (document.hidden && !autoLoad.waitingForTab && autoLoad.backgroundNudges >= HIDER.LIMITS.AUTOLOAD_NOTICE_AFTER_NUDGES) {
-                autoLoad.waitingForTab = true;
-                updatePills();
             }
 
             if (document.hidden && ++autoLoad.backgroundNudges > HIDER.LIMITS.AUTOLOAD_MAX_BACKGROUND_NUDGES) {
@@ -2079,13 +2067,6 @@
                 autoLoad.stalls = 0;
                 autoLoad.backgroundNudges = 0;
                 scheduleAutoLoad();
-                clearTimeout(waitNoticeTimer);
-                if (autoLoad.waitingForTab) {
-                    waitNoticeTimer = setTimeout(() => {
-                        autoLoad.waitingForTab = false;
-                        updatePills();
-                    }, HIDER.TIMING.WAIT_NOTICE_LINGER_MS);
-                }
             });
 
             // Instagram changes the column count with window width; rescan so the grid follows.
@@ -2336,15 +2317,23 @@
             refs.toggle.setAttribute('aria-label', hiddenCount > 0 ? `${spec.ARIA}, ${spec.count(hiddenCount)}` : spec.ARIA);
         };
 
-        // The pause notice lives on one pill only: the first toggle that is switched on.
-        const getNoticeOwner = () => FILTER_NAMES.find(name => filters[name]) || null;
+        // The Resume button lives on one pill only: the first toggle that is switched on.
+        const getResumeOwner = () => FILTER_NAMES.find(name => filters[name]) || null;
+
+        // The pills are only useful where there are posts to filter. A private, empty or unavailable
+        // profile has none, so this needs no language-dependent text matching.
+        const syncPostPresence = () => {
+            const hasPosts = Boolean(document.querySelector(HIDER.SELECTORS.POST_LINKS));
+            setRootFlag('xivHasPosts', hasPosts);
+        };
 
         const updatePills = () => {
             if (!pillBar) return;
-            const noticeOwner = getNoticeOwner();
+            syncPostPresence();
+            const resumeOwner = getResumeOwner();
 
             FILTER_NAMES.forEach(name => {
-                const { pill, toggle, noticeSlot, notice, resume } = pillBar.refs[name];
+                const { pill, toggle, resumeSlot, resume } = pillBar.refs[name];
                 const isHiding = filters[name];
 
                 // "On" means the posts are visible, so the switch and its word are the opposite of hiding.
@@ -2354,9 +2343,7 @@
                 toggle.setAttribute('aria-checked', String(!isHiding));
 
                 updateCaption(name);
-                notice.textContent = autoLoad.paused ? HIDER.TEXT.PAUSED : HIDER.TEXT.WAITING_FOR_TAB;
-                resume.hidden = !autoLoad.paused;
-                setSlotOpen(noticeSlot, (autoLoad.paused || autoLoad.waitingForTab) && name === noticeOwner);
+                setSlotOpen(resumeSlot, autoLoad.paused && name === resumeOwner);
             });
         };
 
@@ -2448,11 +2435,7 @@
 
             toggle.append(icon, textColumn);
 
-            // Pause notice (only when the circuit breaker trips)
-            const notice = document.createElement('span');
-            notice.className = 'xiv-pill-notice';
-            notice.setAttribute('role', 'status');
-            notice.textContent = HIDER.TEXT.PAUSED;
+            // Resume button (only shown when the circuit breaker pauses auto-loading)
 
             const resume = document.createElement('button');
             resume.type = 'button';
@@ -2460,11 +2443,11 @@
             resume.textContent = HIDER.TEXT.RESUME;
             resume.addEventListener('click', resumeAutoLoad);
 
-            const noticeSlot = createSlot(notice, resume);
+            const resumeSlot = createSlot(resume);
             const track = createSwitchTrack();
 
-            // Order on screen: icon and two-line text on the left, the pause notice when needed, the switch pinned right.
-            pill.append(createGlassLayers(), toggle, noticeSlot, track);
+            // Order on screen: icon and two-line text on the left, the Resume button when needed, the switch pinned right.
+            pill.append(createGlassLayers(), toggle, resumeSlot, track);
 
             // Every part of the pill toggles it, except the Resume button.
             // (Keyboard users still reach the inner switch button, whose click bubbles up to here.)
@@ -2473,7 +2456,7 @@
                 toggleFilter(name);
             });
 
-            return { pill, toggle, caption, noticeSlot, notice, resume, maxChars: HIDER.LIMITS.CAPTION_RESERVE_CHARS };
+            return { pill, toggle, caption, resumeSlot, resume, maxChars: HIDER.LIMITS.CAPTION_RESERVE_CHARS };
         };
 
         const createPillBar = () => {
@@ -2554,6 +2537,7 @@
 
                 const shortcutName = FILTER_NAMES.find(name => HIDER.FILTERS[name].SHORTCUT_CODE === e.code);
                 if (!shortcutName) return;
+                if (document.documentElement.dataset.xivHasPosts !== 'true') return;
 
                 if (e.shiftKey) {
                     e.preventDefault();
@@ -2763,7 +2747,8 @@
                 pointer-events: none;
             }
 
-            html:not([data-xiv-profile-grid="true"]) .xiv-pill-lane {
+            html:not([data-xiv-profile-grid="true"]) .xiv-pill-lane,
+            html:not([data-xiv-has-posts="true"]) .xiv-pill-lane {
                 display: none;
             }
 
@@ -2867,7 +2852,8 @@
                 }
             }
 
-            html:not([data-xiv-profile-grid="true"]) .xiv-pill-row {
+            html:not([data-xiv-profile-grid="true"]) .xiv-pill-row,
+            html:not([data-xiv-has-posts="true"]) .xiv-pill-row {
                 opacity: 0;
                 visibility: hidden;
                 transform: translate3d(-50%, -0.65rem, 0);
@@ -3178,11 +3164,6 @@
 
             .xiv-pill-resume[hidden] {
                 display: none;
-            }
-
-            .xiv-pill-notice {
-                font-weight: 500;
-                text-shadow: 0 0 0.25rem rgba(0, 0, 0, 0.45);
             }
 
             @media (prefers-reduced-motion: reduce) {
