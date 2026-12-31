@@ -2,7 +2,7 @@
 // @name         [Instagram] Viewed Post Marker
 // @namespace    https://github.com/myouisaur/Instagram
 // @icon         https://www.instagram.com/favicon.ico
-// @version      10.0
+// @version      11.0
 // @description  Mark Instagram posts as viewed with silent cross-device sync, and hide viewed posts or Reels from profile grids with a tap.
 // @author       Xiv
 // @match        *://*.instagram.com/*
@@ -11,7 +11,9 @@
 // @grant        GM_deleteValue
 // @grant        GM_xmlhttpRequest
 // @grant        GM_addValueChangeListener
+// @grant        GM_removeValueChangeListener
 // @grant        GM_registerMenuCommand
+// @connect      ig-viewed-post-marker.myouisaur.workers.dev
 // @connect      api.github.com
 // @connect      raw.githubusercontent.com
 // @connect      *
@@ -25,8 +27,6 @@
     'use strict';
 
     // Guard against duplicate initialization in SPA environments.
-    // Scoped to this script specifically — a generic name here would collide with any other
-    // userscript that happens to use the same flag (this has happened in practice).
     if (window.xivIgSeenPostMarkerInitialized) return;
     window.xivIgSeenPostMarkerInitialized = true;
 
@@ -45,32 +45,43 @@
         // --- Identifiers & Namespaces ---
         UI_PREFIX: 'xiv-ig-seen',
         STORAGE_KEY: 'xiv_ig_seen_data_v3',
+        BASE_KEY: 'xiv_ig_seen_base_v1',
         TOKEN_KEY: 'xiv_ig_github_token',
         DIRTY_KEY: 'xiv_ig_sync_dirty',
         LAST_FETCH_KEY: 'xiv_ig_last_fetch',
-        MUTEX_KEY: 'xiv_ig_global_mutex',
-        SYNC_LOCK_KEY: 'xiv_ig_cloud_sync_lock',
+        TICKET_KEY: 'xiv_ig_seen_tickets',
 
         // --- Legacy Migration Keys ---
         LEGACY_TM_STORAGE_KEY: 'tm_ig_seen_data_v3',
         LEGACY_TM_TOKEN_KEY: 'tm_ig_github_token',
         LEGACY_V2_STORAGE_KEY: 'tm_ig_seen_data_v2',
 
-        // --- Timing ---
+        // --- Cross-Tab Ticket Lock (Bakery Algorithm, ported from Xiv Media Downloader) ---
+        TICKET_STALE_MS: 4000,
+        TICKET_HEARTBEAT_MS: 1500,
+        TICKET_FALLBACK_POLL_MS: 250,
+        TICKET_ACQUIRE_TIMEOUT_MS: 20000,
+
+        // --- Sync Timing & Reliability ---
         OBSERVER_DEBOUNCE_MS: 150,
         ROUTER_SETTLE_DELAY_MS: 250,
-        CLOUD_HISTORY_THROTTLE_MS: 10000,
-        CLOUD_FOCUS_THROTTLE_MS: 2000,
-        CLOUD_REQUEST_TIMEOUT_MS: 15000,
+        LOCAL_PUSH_DEBOUNCE_MS: 300,          // Coalesces rapid clicks while pushing sub-second
+        CLOUD_POLL_INTERVAL_MS: 10000,        // Background pull cadence while tab is visible
+        CLOUD_FOCUS_THROTTLE_MS: 1500,        // Pull immediately when switching back to Instagram
+        CLOUD_REQUEST_TIMEOUT_MS: 30000,
+        CLOUD_WRITE_MIN_GAP_MS: 500,
         CLOUD_RATE_LIMIT_BACKOFF_MS: 60 * 60 * 1000,
-        CLOUD_PUSH_RETRY_LIMIT: 3,
+        SYNC_MAX_CONFLICT_RETRIES: 4,
+        SYNC_MAX_PASSES: 5,
+        SYNC_CONFLICT_RETRY_MS: 250,
+        SYNC_TRANSIENT_RETRY_BASE_MS: 1000,
+        SYNC_RETRY_LATER_MS: 15000,
+        SYNC_RETRY_LATER_MAX: 5,
 
         // --- Visual Settings ---
         CHECKMARK_SIZE: '7.5rem',
         CHECKMARK_COLOR: '#4ade80',
         OVERLAY_DIM_OPACITY: 0.50,
-        // Max allowed size/position difference between the seen-overlay and its thumbnail
-        // before a layout-drift warning is logged.
         GEOMETRY_TOLERANCE_PX: 3,
 
         // --- Post Expansion (Single-Post Permalink Pages Only) ---
@@ -92,69 +103,58 @@
         DEBUG: false,
         LOG_PREFIX: 'IG Tracker',
 
-        // --- Storage Keys (session only, never synced) ---
         STORAGE_KEY: 'xiv_revealed_reels_session',
 
-        // --- Feature Flags ---
         FEATURES: {
-            AUTO_LOAD: true,               // Keeps loading posts while every post on screen is hidden by a toggle
-            KEEP_GRID_UNDER_POST_MODAL: true, // Leaves the hidden posts alone while a post opens as a pop-up over the profile
-            AUTO_LOAD_IN_BACKGROUND: true  // Keeps trying while the tab is hidden (the browser may still slow Instagram's own loading)
+            AUTO_LOAD: true,
+            KEEP_GRID_UNDER_POST_MODAL: true,
+            AUTO_LOAD_IN_BACKGROUND: true
         },
 
-        // --- Routes ---
         ROUTES: {
-            // Pages Instagram shows as a pop-up over the profile: a post (/p/abc/, /reel/abc/,
-            // /username/p/abc/) or the people lists (/username/followers/, /username/following/,
-            // /username/followers/mutualOnly)
             POST_PATH: /^\/(?:(?:[^/]+\/)?(?:p|reel|reels)\/[^/]+|[^/]+\/(?:followers|following)(?:\/|$))/
         },
 
-        // --- Timing (ms) ---
         TIMING: {
             ROUTE_RESCAN_MS: [150, 400, 800],
             AUTOLOAD_DELAY_MS: 500,
             AUTOLOAD_HOP_RESTORE_MS: 180,
             RESIZE_DEBOUNCE_MS: 200,
             BADGE_POP_MS: 360,
-            REFLOW_MS: 800 // posts gliding into place when a toggle flips
+            REFLOW_MS: 800
         },
 
-        // --- Motion: one place to tune how fast and soft every animation feels ---
         MOTION: {
             EASE: 'cubic-bezier(0.4, 0, 0.2, 1)',
-            EASE_SPRING: 'cubic-bezier(0.34, 1.25, 0.64, 1)', // slight overshoot for the knob and glyphs
+            EASE_SPRING: 'cubic-bezier(0.34, 1.25, 0.64, 1)',
             SHORT: '0.5s',
             MEDIUM: '0.75s',
             LONG: '0.95s'
         },
 
-        // --- Limits ---
         LIMITS: {
-            AUTOLOAD_VIEWPORT_FACTOR: 1.5,        // "enough content" = last visible post sits below 1.5 screens
-            AUTOLOAD_HOP_AFTER_STALLS: 2,         // escalate from tiny nudge to bottom hop after N stalls
-            AUTOLOAD_MAX_STALLS: 4,               // stop nudging after N nudges with nothing new loading
-            AUTOLOAD_MAX_HIDDEN_ONLY_BATCHES: 30, // circuit breaker: consecutive batches with nothing visible
-            RUNWAY_VH: 250,                       // temporary scroll room (in vh) while everything loaded is hidden
-            REFLOW_MAX_CELLS: 300,                // cap on posts animated per reflow
-            CAPTION_RESERVE_CHARS: 10,            // caption width kept free from the start ("999 hidden"), so the pill never resizes
-            AUTOLOAD_MAX_BACKGROUND_NUDGES: 60,   // stop trying in a hidden tab after N attempts; resumes when the tab returns
-            TOP_BAR_MAX_HEIGHT_RATIO: 0.16        // a fixed bar taller than this share of the screen is not a header
+            AUTOLOAD_VIEWPORT_FACTOR: 1.5,
+            AUTOLOAD_HOP_AFTER_STALLS: 2,
+            AUTOLOAD_MAX_STALLS: 4,
+            AUTOLOAD_MAX_HIDDEN_ONLY_BATCHES: 30,
+            RUNWAY_VH: 250,
+            REFLOW_MAX_CELLS: 300,
+            CAPTION_RESERVE_CHARS: 10,
+            AUTOLOAD_MAX_BACKGROUND_NUDGES: 60,
+            TOP_BAR_MAX_HEIGHT_RATIO: 0.16
         },
 
-        // --- Layout (fallbacks only: real column count and gaps are measured from Instagram's own grid) ---
         LAYOUT: {
             GRID_COLUMNS: 3,
             GRID_GAP: 'clamp(0.0625rem, 0.3vw, 0.25rem)',
-            PILL_LANE_HEIGHT_REM: 3.75,    // empty space reserved above the posts for the pills
-            PILL_LANE_OFFSET_REM: 0.5625,  // fallback gap from the top of the lane, used only until the pills can be measured
-            PILL_ROW_GAP: '0.5rem',        // space between the two pills
-            STICKY_TOP_MIN_REM: 0.875,     // pills' gap from the top of the screen once pinned
-            VIEWPORT_EDGE_PAD_REM: 0.75,   // keeps the pills fully on screen on narrow windows
+            PILL_LANE_HEIGHT_REM: 3.75,
+            PILL_LANE_OFFSET_REM: 0.5625,
+            PILL_ROW_GAP: '0.5rem',
+            STICKY_TOP_MIN_REM: 0.875,
+            VIEWPORT_EDGE_PAD_REM: 0.75,
             ROOT_FALLBACK_FONT_PX: 16
         },
 
-        // --- Selectors ---
         SELECTORS: {
             MAIN_CONTAINER: 'main, div[role="main"]',
             TABLIST: '[role="tablist"]',
@@ -169,7 +169,6 @@
             GRID_CELLS: '[data-xiv-grid-row="true"] > *'
         },
 
-        // --- DOM Identifiers ---
         IDS: {
             DIALOG_OPEN_ATTR: 'xivDialogOpen',
             PILL_ANCHOR: 'xiv-pill-anchor',
@@ -177,10 +176,8 @@
             PILL_LANE: 'xiv-pill-lane'
         },
 
-        // --- CSS Classes ---
         PILL_GLASS_LAYERS: ['lens', 'scatter', 'chroma', 'rim'],
 
-        // --- Stroke icon parts (24x24 grid, round caps): a frame plus two glyphs that crossfade with state ---
         GLYPHS: {
             REELS: {
                 FRAME: 'M8 3h8a5 5 0 0 1 5 5v8a5 5 0 0 1-5 5H8a5 5 0 0 1-5-5V8a5 5 0 0 1 5-5z',
@@ -194,13 +191,12 @@
             }
         },
 
-        // --- The two toggles. Order here is the order of the pills on screen. ---
         FILTERS: {
             reels: {
                 ROOT_ATTR: 'xivRemoveReels',
                 CELL_ATTR: 'xivReelCell',
                 CELL_SELECTOR: '[data-xiv-reel-cell="true"]',
-                SHORTCUT_CODE: 'KeyH', // Alt + Shift + H
+                SHORTCUT_CODE: 'KeyH',
                 GLYPHS: 'REELS',
                 LABEL: 'Reels',
                 ARIA: 'Show Reels',
@@ -212,7 +208,7 @@
                 ROOT_ATTR: 'xivHideViewed',
                 CELL_ATTR: 'xivViewedCell',
                 CELL_SELECTOR: '[data-xiv-viewed-cell="true"]',
-                SHORTCUT_CODE: 'KeyV', // Alt + Shift + V
+                SHORTCUT_CODE: 'KeyV',
                 GLYPHS: 'VIEWED',
                 LABEL: 'Viewed',
                 ARIA: 'Show viewed posts',
@@ -222,7 +218,6 @@
             }
         },
 
-        // --- UI Text ---
         TEXT: {
             PILL_ON: 'On',
             PILL_OFF: 'Off',
@@ -232,10 +227,9 @@
             hidden: (n) => `${n.toLocaleString()} hidden`
         },
 
-        // --- Theme ---
         THEME: {
             DARK: {
-                COVER_BG: '#0c1014', // Matches exact IG Dark Mode
+                COVER_BG: '#0c1014',
                 BTN_BG: 'rgba(30, 30, 30, 0.85)',
                 BTN_TEXT: '#ffffff',
                 BTN_BORDER: 'rgba(255, 255, 255, 0.15)',
@@ -245,7 +239,7 @@
                 TRACK_ON_BG: 'rgba(255, 255, 255, 0.34)',
             },
             LIGHT: {
-                COVER_BG: '#FFFFFF', // Matches IG Light Mode
+                COVER_BG: '#FFFFFF',
                 BTN_BG: 'rgba(255, 255, 255, 0.95)',
                 BTN_TEXT: '#000000',
                 BTN_BORDER: 'rgba(0, 0, 0, 0.1)',
@@ -284,39 +278,292 @@
 
         extractShortcode(url) {
             if (!url) return null;
-            // Strictly extract the shortcode, rejecting sub-paths like /liked_by/ or /comments/
             const match = url.match(/\/(?:p|reel)\/([a-zA-Z0-9_-]+)\/?(?:[\?#].*)?$/);
             return match ? match[1] : null;
         }
     };
 
     // =========================================================
-    // CLOUD API ENGINE
+    // CROSS-TAB TICKET LOCK (Bakery Algorithm — Xiv Media Downloader)
+    // =========================================================
+    function createTicketLock(storageKey, label) {
+        const tabId = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}`;
+        let heartbeatTimer = null;
+
+        function readTickets() {
+            try {
+                const parsed = JSON.parse(GM_getValue(storageKey, '{}'));
+                return (parsed && typeof parsed === 'object') ? parsed : {};
+            } catch (e) {
+                return {};
+            }
+        }
+
+        function writeTickets(tickets) {
+            try {
+                GM_setValue(storageKey, JSON.stringify(tickets));
+            } catch (e) {
+                console.error(`[IG Tracker][${label}] Failed to write ticket table`, e);
+            }
+        }
+
+        function pruneStale(tickets) {
+            const now = Date.now();
+            let changed = false;
+            Object.keys(tickets).forEach(id => {
+                if (now - tickets[id].time > CONFIG.TICKET_STALE_MS) {
+                    delete tickets[id];
+                    changed = true;
+                }
+            });
+            return changed;
+        }
+
+        function hasLowestTicket(tickets) {
+            const mine = tickets[tabId];
+            if (!mine) return false;
+            return Object.keys(tickets).every(id => {
+                if (id === tabId) return true;
+                const other = tickets[id];
+                if (other.num !== mine.num) return other.num > mine.num;
+                return id > tabId;
+            });
+        }
+
+        function waitForChange(timeoutMs) {
+            return new Promise(resolve => {
+                let settled = false;
+                let listenerHandle = null;
+                let fallbackTimer = null;
+
+                const done = () => {
+                    if (settled) return;
+                    settled = true;
+                    if (listenerHandle !== null && typeof GM_removeValueChangeListener === 'function') {
+                        try { GM_removeValueChangeListener(listenerHandle); } catch (e) {}
+                    }
+                    if (fallbackTimer) clearTimeout(fallbackTimer);
+                    resolve();
+                };
+
+                if (typeof GM_addValueChangeListener === 'function') {
+                    try {
+                        listenerHandle = GM_addValueChangeListener(storageKey, done);
+                    } catch (e) {
+                        listenerHandle = null;
+                    }
+                }
+                fallbackTimer = setTimeout(done, timeoutMs);
+            });
+        }
+
+        async function acquire() {
+            const startedAt = Date.now();
+            let tickets = readTickets();
+            pruneStale(tickets);
+            const myNum = 1 + Object.values(tickets).reduce((max, t) => Math.max(max, t.num), 0);
+            tickets[tabId] = { num: myNum, time: Date.now() };
+            writeTickets(tickets);
+
+            while (true) {
+                tickets = readTickets();
+                let changed = pruneStale(tickets);
+                if (!tickets[tabId]) {
+                    tickets[tabId] = { num: myNum, time: Date.now() };
+                    changed = true;
+                }
+                if (changed) writeTickets(tickets);
+
+                if (hasLowestTicket(tickets)) return;
+
+                if (Date.now() - startedAt > CONFIG.TICKET_ACQUIRE_TIMEOUT_MS) {
+                    console.warn(`[IG Tracker][${label}] Fair-turn timeout — forcing execution.`);
+                    return;
+                }
+
+                await waitForChange(CONFIG.TICKET_FALLBACK_POLL_MS * 4);
+            }
+        }
+
+        function release() {
+            if (heartbeatTimer) {
+                clearInterval(heartbeatTimer);
+                heartbeatTimer = null;
+            }
+            const tickets = readTickets();
+            if (tickets[tabId]) {
+                delete tickets[tabId];
+                writeTickets(tickets);
+            }
+        }
+
+        function startHeartbeat() {
+            heartbeatTimer = setInterval(() => {
+                const tickets = readTickets();
+                if (tickets[tabId]) {
+                    tickets[tabId].time = Date.now();
+                    writeTickets(tickets);
+                }
+            }, CONFIG.TICKET_HEARTBEAT_MS);
+        }
+
+        async function withLock(callback) {
+            await acquire();
+            startHeartbeat();
+            try {
+                return await callback();
+            } finally {
+                release();
+            }
+        }
+
+        return { withLock };
+    }
+
+    const SeenLock = createTicketLock(CONFIG.TICKET_KEY, 'SeenLock');
+
+    // =========================================================
+    // THREE-WAY SEEN MERGE ENGINE (Pure Logic)
+    // =========================================================
+    // Viewed post   -> present in Map (shortcode -> timestamp) -> saved in JSON
+    // Unviewed post -> absent from Map                         -> removed from JSON
+    //
+    // Three-way merge rules against last synced snapshot (`baseKeys`):
+    //   - In base, still in BOTH local & cloud -> keep (still viewed)
+    //   - In base, missing from EITHER side    -> unviewed there, remove everywhere
+    //   - Not in base, present on EITHER side  -> newly viewed, keep everywhere
+    const SeenMerge = {
+        // Normalizes current { shortcode: timestamp }, array [shortcode],
+        // and legacy { shortcode: { s: true/false, t: timestamp } } payloads.
+        // Legacy { s: false } entries are cleanly discarded!
+        toMap(raw) {
+            const map = new Map();
+            if (!raw) return map;
+
+            if (Array.isArray(raw)) {
+                const now = Date.now();
+                for (const code of raw) {
+                    if (typeof code === 'string' && code) map.set(code, now);
+                }
+                return map;
+            }
+
+            if (typeof raw === 'object') {
+                for (const [code, val] of Object.entries(raw)) {
+                    if (!code || code === '__proto__') continue;
+                    if (typeof val === 'number' && Number.isFinite(val)) {
+                        map.set(code, val);
+                    } else if (val === true) {
+                        map.set(code, Date.now());
+                    } else if (val && typeof val === 'object') {
+                        if (val.s === true) {
+                            map.set(code, Number.isFinite(val.t) ? val.t : Date.now());
+                        }
+                    }
+                }
+            }
+            return map;
+        },
+
+        // Detects if a raw payload still contains legacy `{ s: ... }` objects
+        // so the first sync knows to rewrite the cloud file into the clean format.
+        hasLegacyEntries(raw) {
+            if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return false;
+            return Object.values(raw).some(v => v && typeof v === 'object' && 's' in v);
+        },
+
+        toPayload(map) {
+            const entries = Array.from(map.entries()).sort((a, b) => (a[1] - b[1]) || a[0].localeCompare(b[0]));
+            const obj = {};
+            for (const [code, ts] of entries) {
+                obj[code] = ts;
+            }
+            return obj;
+        },
+
+        sameKeys(mapA, mapB) {
+            if (mapA.size !== mapB.size) return false;
+            for (const key of mapA.keys()) {
+                if (!mapB.has(key)) return false;
+            }
+            return true;
+        },
+
+        sameKeysAsSet(keySet, map) {
+            if (!keySet || keySet.size !== map.size) return false;
+            for (const key of map.keys()) {
+                if (!keySet.has(key)) return false;
+            }
+            return true;
+        },
+
+        merge(localMap, cloudMap, baseKeys) {
+            const result = new Map();
+            const allKeys = new Set([...cloudMap.keys(), ...localMap.keys()]);
+
+            allKeys.forEach(code => {
+                const inLocal = localMap.has(code);
+                const inCloud = cloudMap.has(code);
+                const wasSynced = !!baseKeys && baseKeys.has(code);
+
+                const keep = wasSynced ? (inLocal && inCloud) : (inLocal || inCloud);
+                if (!keep) return;
+
+                const localTs = localMap.get(code) || 0;
+                const cloudTs = cloudMap.get(code) || 0;
+                result.set(code, Math.max(localTs, cloudTs) || Date.now());
+            });
+
+            return result;
+        }
+    };
+
+    // =========================================================
+    // CLOUD API ENGINE (Versioned Compare-and-Swap)
     // =========================================================
     const CloudAPI = {
         rateLimitResetTime: 0,
+        _putChain: Promise.resolve(),
 
         isRateLimited() {
             return Date.now() < this.rateLimitResetTime;
         },
 
-        handleRateLimit(status) {
-            if (status === 403 || status === 429) {
-                this.rateLimitResetTime = Date.now() + CONFIG.CLOUD_RATE_LIMIT_BACKOFF_MS;
-                console.warn('[IG Tracker] GitHub API rate limit hit. Pausing cloud sync for 1 hour.');
-                UI.showAuthToast('GitHub Sync: Rate limit reached. Pausing sync for 1 hour.', 'warning');
-                return true;
+        buildError(message, { isTransient = false, isConflict = false } = {}) {
+            return Object.assign(new Error(message), { isTransient, isConflict });
+        },
+
+        // Distinguishes genuine GitHub rate limits from bad/expired tokens
+        handleRateLimit(res) {
+            if (res.status !== 403 && res.status !== 429) return false;
+            if (res.status === 403 && !JSON.stringify(res.response || '').toLowerCase().includes('rate limit')) {
+                return false;
             }
-            return false;
+            this.rateLimitResetTime = Date.now() + CONFIG.CLOUD_RATE_LIMIT_BACKOFF_MS;
+            console.warn('[IG Tracker] GitHub API rate limit hit. Pausing cloud sync for 1 hour.');
+            UI.showAuthToast('GitHub Sync: Rate limit reached. Pausing sync for 1 hour.', 'warning');
+            return true;
+        },
+
+        parseVersionHeader(headersText) {
+            const match = /^x-cloud-version:\s*(\S+)/im.exec(headersText || '');
+            return match ? match[1] : null;
         },
 
         getToken() {
             return (GM_getValue(CONFIG.TOKEN_KEY, '') || '').trim();
         },
 
+        isValid() {
+            return Boolean(this.getToken());
+        },
+
         async promptForToken() {
             const currentToken = this.getToken();
-            const newToken = window.prompt('[Instagram Viewed Post Marker]\n\nEnter your GitHub Personal Access Token to enable cloud sync:\n\n(Leave blank to remove your token)', currentToken);
+            const newToken = window.prompt(
+                '[Instagram Viewed Post Marker]\n\nEnter your GitHub Personal Access Token to enable cloud sync:\n\n(Leave blank to remove your token)',
+                currentToken
+            );
             if (newToken !== null) {
                 const trimmedToken = newToken.trim();
                 if (trimmedToken === '') {
@@ -326,11 +573,12 @@
                 }
 
                 GM_setValue(CONFIG.TOKEN_KEY, trimmedToken);
+                this.rateLimitResetTime = 0;
                 try {
                     await Storage.fetchCloudBackground(true);
                     UI.showAuthToast('GitHub Token authenticated and synced successfully!', 'success');
                 } catch (e) {
-                    console.warn(`[IG Tracker] Initial sync failed with new token:`, e);
+                    console.warn('[IG Tracker] Initial sync failed with new token:', e);
                 }
                 return true;
             }
@@ -347,84 +595,480 @@
             };
         },
 
-        fetch(targetPath = CLOUD_CONFIG.PATH) {
+        fetchVersioned(targetPath = CLOUD_CONFIG.PATH) {
             return new Promise((resolve, reject) => {
-                if (!this.getToken()) {
-                    return resolve({});
-                }
-                if (this.isRateLimited()) {
-                    return reject(new Error('GitHub API is currently rate limited.'));
-                }
-
-                const cacheBusterUrl = `${CLOUD_CONFIG.WORKER_URL}?t=${Date.now()}`;
+                if (!this.getToken()) return resolve({ data: null, version: null });
+                if (this.isRateLimited()) return reject(new Error('GitHub API is currently rate limited.'));
 
                 GM_xmlhttpRequest({
                     method: 'GET',
-                    url: cacheBusterUrl,
+                    url: CLOUD_CONFIG.WORKER_URL,
                     headers: this.getHeaders(targetPath),
                     responseType: 'json',
                     timeout: CONFIG.CLOUD_REQUEST_TIMEOUT_MS,
                     onload: (res) => {
-                        if (this.handleRateLimit(res.status)) {
-                            return reject(new Error('Rate limit hit.'));
-                        }
+                        if (this.handleRateLimit(res)) return reject(new Error('Rate limit hit.'));
 
-                        if (res.status === 401 || res.status === 400) {
-                            UI.showAuthToast('GitHub Sync: Invalid or expired token. Click to update.', 'error');
-                            return resolve({});
+                        if (res.status === 401 || res.status === 403) {
+                            UI.showAuthToast('GitHub Sync: Invalid or unauthorized token. Click to update.', 'error');
+                            return reject(new Error('Invalid or unauthorized GitHub token.'));
                         }
 
                         if (res.status === 200) {
                             let data = res.response;
                             if (typeof data === 'string') {
                                 try { data = JSON.parse(data); }
-                                catch (e) { resolve({}); return; }
+                                catch (e) { return reject(new Error('Invalid JSON from cloud worker.')); }
                             }
-                            resolve(data);
+                            resolve({
+                                data: data ?? {},
+                                version: this.parseVersionHeader(res.responseHeaders)
+                            });
                         } else if (res.status === 404) {
-                            resolve({});
+                            resolve({ data: null, version: null });
                         } else {
-                            reject(new Error(`Fetch failed: ${res.status}`));
+                            reject(this.buildError(`Fetch failed with status ${res.status}`, {
+                                isTransient: res.status >= 500
+                            }));
                         }
                     },
-                    onerror: reject,
-                    ontimeout: reject
+                    onerror: () => reject(this.buildError('Network error while contacting cloud worker.', { isTransient: true })),
+                    ontimeout: () => reject(this.buildError('Cloud fetch timed out.', { isTransient: true }))
                 });
             });
         },
 
-        put(targetPath, payloadData) {
+        put(targetPath, payloadData, expectedVersion = null) {
+            const result = this._putChain.then(() => this._putNow(targetPath, payloadData, expectedVersion));
+            this._putChain = result
+                .catch(() => {})
+                .then(() => new Promise(resolve => setTimeout(resolve, CONFIG.CLOUD_WRITE_MIN_GAP_MS)));
+            return result;
+        },
+
+        _putNow(targetPath, payloadData, expectedVersion) {
             return new Promise((resolve, reject) => {
                 if (!this.getToken()) return reject(new Error('No GitHub token configured.'));
                 if (this.isRateLimited()) return reject(new Error('GitHub API is currently rate limited.'));
 
+                const headers = {
+                    ...this.getHeaders(targetPath),
+                    'Content-Type': 'application/json'
+                };
+                if (expectedVersion) headers['X-Expected-Version'] = expectedVersion;
+
                 GM_xmlhttpRequest({
                     method: 'PUT',
                     url: CLOUD_CONFIG.WORKER_URL,
-                    headers: {
-                        ...this.getHeaders(targetPath),
-                        'Content-Type': 'application/json'
-                    },
+                    headers,
                     data: JSON.stringify(payloadData),
                     responseType: 'json',
                     timeout: CONFIG.CLOUD_REQUEST_TIMEOUT_MS,
                     onload: (res) => {
-                        if (this.handleRateLimit(res.status)) {
-                            return reject(new Error('Rate limit hit.'));
+                        if (this.handleRateLimit(res)) return reject(new Error('Rate limit hit.'));
+
+                        if (res.status === 401 || res.status === 403) {
+                            UI.showAuthToast('GitHub Sync: Invalid or unauthorized token. Click to update.', 'error');
+                            return reject(new Error('Token rejected by server.'));
                         }
 
-                        if (res.status === 401 || res.status === 400) {
-                            UI.showAuthToast('GitHub Sync: Invalid or expired token. Click to update.', 'error');
-                            return reject(new Error(`Token rejected by server.`));
+                        if (res.status >= 200 && res.status < 300) {
+                            resolve({ version: this.parseVersionHeader(res.responseHeaders) });
+                        } else {
+                            let msg = `HTTP ${res.status}`;
+                            if (res.response && res.response.error) msg += `: ${res.response.error}`;
+                            reject(this.buildError(msg, {
+                                isConflict: res.status === 409 || res.status === 422,
+                                isTransient: res.status >= 500
+                            }));
                         }
-
-                        if (res.status >= 200 && res.status < 300) resolve();
-                        else reject(new Error(`Upload failed: ${res.status}`));
                     },
-                    onerror: reject,
-                    ontimeout: reject
+                    onerror: () => reject(this.buildError('Network error while uploading to cloud worker.', { isTransient: true })),
+                    ontimeout: () => reject(this.buildError('Cloud upload timed out.', { isTransient: true }))
                 });
             });
+        }
+    };
+
+    // =========================================================
+    // STORAGE & SYNC MODULE (Xiv Media Downloader Architecture)
+    // =========================================================
+    const Storage = {
+        _map: new Map(), // shortcode -> timestamp (ONLY viewed posts exist in this map)
+        _taskQueue: Promise.resolve(),
+        _syncInFlight: null,
+        _syncRerunRequested: false,
+        _pushDebounceTimer: null,
+        _retryLaterTimer: null,
+        _retryLaterCount: 0,
+        _lastSyncError: '',
+
+        async init() {
+            this.migrateLegacyNamespaces();
+            this._map = this._readFreshLocalMap();
+            this._cleanupLegacyLocalFormat();
+            this.setupCrossTabSync();
+            this.setupDirtyListener();
+
+            if (!CloudAPI.getToken()) {
+                UI.showAuthToast('GitHub Sync: Token missing. Click to add.', 'error');
+            } else {
+                this.fetchCloudBackground(true).catch(() => {});
+            }
+        },
+
+        migrateLegacyNamespaces() {
+            const oldToken = GM_getValue(CONFIG.LEGACY_TM_TOKEN_KEY, null);
+            if (oldToken && !GM_getValue(CONFIG.TOKEN_KEY, null)) {
+                GM_setValue(CONFIG.TOKEN_KEY, oldToken);
+                this.cleanupLegacyKey(CONFIG.LEGACY_TM_TOKEN_KEY);
+            }
+
+            const oldData = GM_getValue(CONFIG.LEGACY_TM_STORAGE_KEY, null);
+            if (oldData && !GM_getValue(CONFIG.STORAGE_KEY, null)) {
+                GM_setValue(CONFIG.STORAGE_KEY, oldData);
+                this.cleanupLegacyKey(CONFIG.LEGACY_TM_STORAGE_KEY);
+            }
+
+            const rawV2 = GM_getValue(CONFIG.LEGACY_V2_STORAGE_KEY, null);
+            if (rawV2 && !GM_getValue(CONFIG.STORAGE_KEY, null)) {
+                try {
+                    const dataV2 = JSON.parse(rawV2);
+                    const migrated = SeenMerge.toMap(dataV2);
+                    GM_setValue(CONFIG.STORAGE_KEY, JSON.stringify(SeenMerge.toPayload(migrated)));
+                    this.cleanupLegacyKey(CONFIG.LEGACY_V2_STORAGE_KEY);
+                } catch (e) {
+                    console.warn('[IG Tracker] V2 legacy migration failed:', e);
+                }
+            }
+        },
+
+        cleanupLegacyKey(key) {
+            try {
+                if (typeof GM_deleteValue === 'function' && GM_getValue(key, undefined) !== undefined) {
+                    GM_deleteValue(key);
+                }
+            } catch (e) {}
+        },
+
+        _queueTask(taskFn) {
+            this._taskQueue = this._taskQueue.then(taskFn).catch(e => {
+                console.error('[IG Tracker] Storage task queue exception', e);
+            });
+            return this._taskQueue;
+        },
+
+        _readFreshLocalMap() {
+            try {
+                const rawStr = GM_getValue(CONFIG.STORAGE_KEY, null);
+                if (!rawStr) return new Map();
+                return SeenMerge.toMap(JSON.parse(rawStr));
+            } catch (e) {
+                console.warn('[IG Tracker] Local storage unreadable; preserving in-memory state.');
+                return new Map(this._map);
+            }
+        },
+
+        // Rewrites local storage once if it still had legacy `{ s: false }` tombstones
+        _cleanupLegacyLocalFormat() {
+            try {
+                const rawStr = GM_getValue(CONFIG.STORAGE_KEY, null);
+                if (!rawStr) return;
+                const parsed = JSON.parse(rawStr);
+                if (SeenMerge.hasLegacyEntries(parsed)) {
+                    GM_setValue(CONFIG.STORAGE_KEY, JSON.stringify(SeenMerge.toPayload(this._map)));
+                }
+            } catch (e) {}
+        },
+
+        _readBase() {
+            try {
+                const raw = GM_getValue(CONFIG.BASE_KEY, null);
+                if (!raw) return null;
+                const parsed = JSON.parse(raw);
+                return Array.isArray(parsed) ? new Set(parsed.filter(k => typeof k === 'string')) : null;
+            } catch (e) {
+                return null;
+            }
+        },
+
+        _writeBase(mergedMap) {
+            GM_setValue(CONFIG.BASE_KEY, JSON.stringify(Array.from(mergedMap.keys())));
+        },
+
+        _setDirty(isDirty) {
+            if (GM_getValue(CONFIG.DIRTY_KEY, false) !== isDirty) {
+                GM_setValue(CONFIG.DIRTY_KEY, isDirty);
+            }
+        },
+
+        // Diffs old in-memory map vs new map and dispatches UI updates for every added/removed post
+        _applyMapAndNotifyUI(nextMap) {
+            const changedCodes = [];
+
+            for (const code of nextMap.keys()) {
+                if (!this._map.has(code)) changedCodes.push([code, true]);
+            }
+            for (const code of this._map.keys()) {
+                if (!nextMap.has(code)) changedCodes.push([code, false]);
+            }
+
+            this._map = new Map(nextMap);
+
+            for (const [shortcode, isSeen] of changedCodes) {
+                document.dispatchEvent(new CustomEvent(`${CONFIG.UI_PREFIX}-sync`, {
+                    detail: { shortcode, isSeen }
+                }));
+            }
+        },
+
+        // Instant zero-polling sync across all open Instagram tabs on the same browser
+        setupCrossTabSync() {
+            if (typeof GM_addValueChangeListener !== 'function') return;
+            GM_addValueChangeListener(CONFIG.STORAGE_KEY, (key, oldValue, newValue, remote) => {
+                if (!remote) return;
+                try {
+                    const remoteLocalMap = SeenMerge.toMap(JSON.parse(newValue || '{}'));
+                    this._applyMapAndNotifyUI(remoteLocalMap);
+                } catch (e) {
+                    console.warn('[IG Tracker] Failed reading cross-tab storage update:', e);
+                }
+            });
+        },
+
+        // Cross-tab dirty hand-off: if a background/closing tab marks dirty, a visible tab finishes the push
+        setupDirtyListener() {
+            if (typeof GM_addValueChangeListener === 'function') {
+                GM_addValueChangeListener(CONFIG.DIRTY_KEY, (key, oldValue, newValue, remote) => {
+                    if (remote && newValue === true && document.visibilityState === 'visible') {
+                        this._scheduleImmediatePush();
+                    }
+                });
+            }
+
+            document.addEventListener('visibilitychange', () => {
+                if (document.visibilityState !== 'visible') return;
+                if (GM_getValue(CONFIG.DIRTY_KEY, false)) {
+                    this._scheduleImmediatePush();
+                } else {
+                    this.fetchCloudBackground(false, true).catch(() => {});
+                }
+            });
+        },
+
+        // Coalesces rapid clicks within 300ms into a single fast cloud transaction
+        _scheduleImmediatePush() {
+            if (this._pushDebounceTimer) clearTimeout(this._pushDebounceTimer);
+            this._pushDebounceTimer = setTimeout(() => {
+                this._pushDebounceTimer = null;
+                this.saveCloud().catch(() => {});
+            }, CONFIG.LOCAL_PUSH_DEBOUNCE_MS);
+        },
+
+        _scheduleRetryLater() {
+            if (this._retryLaterTimer || this._retryLaterCount >= CONFIG.SYNC_RETRY_LATER_MAX) return;
+            this._retryLaterCount++;
+            this._retryLaterTimer = setTimeout(() => {
+                this._retryLaterTimer = null;
+                this._sync().catch(() => {});
+            }, CONFIG.SYNC_RETRY_LATER_MS);
+        },
+
+        async fetchCloudBackground(force = false, isFocusEvent = false) {
+            if (!CloudAPI.isValid() || CloudAPI.isRateLimited()) return;
+            const now = Date.now();
+            const lastFetch = GM_getValue(CONFIG.LAST_FETCH_KEY, 0);
+            const isDirty = GM_getValue(CONFIG.DIRTY_KEY, false);
+
+            if (!force && !isDirty) {
+                const throttle = isFocusEvent ? CONFIG.CLOUD_FOCUS_THROTTLE_MS : CONFIG.CLOUD_POLL_INTERVAL_MS;
+                if (now - lastFetch < throttle) return;
+            }
+
+            GM_setValue(CONFIG.LAST_FETCH_KEY, now);
+            try {
+                await this._sync();
+            } catch (e) {
+                if (force) throw e;
+            }
+        },
+
+        async saveCloud() {
+            if (!CloudAPI.isValid() || CloudAPI.isRateLimited()) return 'skipped';
+            await this._sync();
+            return 'synced';
+        },
+
+        // Overlapping sync triggers share one in-flight run; edits during flight request an automatic pass
+        _sync() {
+            if (this._syncInFlight) {
+                this._syncRerunRequested = true;
+                return this._syncInFlight;
+            }
+            this._syncInFlight = this._runSyncPasses().finally(() => {
+                this._syncInFlight = null;
+            });
+            return this._syncInFlight;
+        },
+
+        async _runSyncPasses() {
+            let passes = 0;
+            try {
+                do {
+                    this._syncRerunRequested = false;
+                    passes++;
+                    await this._syncOnce();
+                } while (this._syncRerunRequested && passes < CONFIG.SYNC_MAX_PASSES);
+                this._lastSyncError = '';
+                this._retryLaterCount = 0;
+            } catch (e) {
+                if (e.message !== this._lastSyncError) {
+                    console.warn(`[IG Tracker] Cloud sync did not finish: ${e.message}`);
+                }
+                this._lastSyncError = e.message;
+                this._scheduleRetryLater();
+                throw e;
+            }
+        },
+
+        async _syncOnce() {
+            let lastTransientError = null;
+
+            for (let attempt = 1; attempt <= CONFIG.SYNC_MAX_CONFLICT_RETRIES; attempt++) {
+                let delayMs = CONFIG.SYNC_CONFLICT_RETRY_MS;
+                try {
+                    const finished = await this._attemptSync();
+                    if (finished) {
+                        GM_setValue(CONFIG.LAST_FETCH_KEY, Date.now());
+                        return;
+                    }
+                } catch (e) {
+                    if (!e.isTransient) {
+                        this._setDirty(true);
+                        throw e;
+                    }
+                    lastTransientError = e;
+                    delayMs = CONFIG.SYNC_TRANSIENT_RETRY_BASE_MS * (2 ** (attempt - 1));
+                }
+
+                if (attempt < CONFIG.SYNC_MAX_CONFLICT_RETRIES) {
+                    await new Promise(resolve => setTimeout(resolve, delayMs));
+                }
+            }
+
+            this._setDirty(true);
+            if (lastTransientError) {
+                throw new Error(`Could not reach cloud (${lastTransientError.message}). Saved locally; will retry.`);
+            }
+            throw new Error('Cloud file kept changing while syncing; will retry automatically.');
+        },
+
+        // Single pull -> three-way merge -> conditional versioned push -> atomic commit
+        async _attemptSync() {
+            const cloud = await CloudAPI.fetchVersioned(CLOUD_CONFIG.PATH);
+            const cloudFileMissing = cloud.data === null;
+
+            if (!cloudFileMissing && typeof cloud.data !== 'object') {
+                throw new Error('Cloud JSON format is invalid; sync paused to protect data.');
+            }
+
+            const cloudMap = SeenMerge.toMap(cloud.data);
+            const cloudHadLegacy = SeenMerge.hasLegacyEntries(cloud.data);
+
+            const plan = await this._planMerge(cloudMap, cloudFileMissing, cloudHadLegacy);
+
+            if (plan.needsPush) {
+                try {
+                    await CloudAPI.put(CLOUD_CONFIG.PATH, SeenMerge.toPayload(plan.merged), cloud.version);
+                } catch (e) {
+                    if (e && e.isConflict) return false; // Another device wrote first — loop and re-merge!
+                    throw e;
+                }
+            }
+
+            await this._commitMerge(plan);
+            return true;
+        },
+
+        async _planMerge(cloudMap, cloudFileMissing, cloudHadLegacy) {
+            let plan = null;
+            await this._queueTask(() => SeenLock.withLock(async () => {
+                const localMap = this._readFreshLocalMap();
+                const baseKeys = cloudFileMissing ? null : this._readBase();
+                const merged = SeenMerge.merge(localMap, cloudMap, baseKeys);
+
+                const needsPush = cloudFileMissing
+                    ? merged.size > 0
+                    : (cloudHadLegacy || !SeenMerge.sameKeys(merged, cloudMap));
+
+                plan = { localMap, baseKeys, merged, needsPush };
+            }));
+            return plan;
+        },
+
+        // Layers any clicks made *while* the HTTP request was in flight right back on top
+        async _commitMerge(plan) {
+            let hasPendingLocalChanges = false;
+
+            await this._queueTask(() => SeenLock.withLock(async () => {
+                const currentMap = this._readFreshLocalMap();
+                const finalMap = SeenMerge.merge(currentMap, plan.merged, plan.localMap);
+
+                const storageChanged = !SeenMerge.sameKeys(finalMap, currentMap);
+                if (storageChanged) {
+                    GM_setValue(CONFIG.STORAGE_KEY, JSON.stringify(SeenMerge.toPayload(finalMap)));
+                }
+                this._applyMapAndNotifyUI(finalMap);
+
+                if (!SeenMerge.sameKeysAsSet(plan.baseKeys, plan.merged)) {
+                    this._writeBase(plan.merged);
+                }
+
+                hasPendingLocalChanges = !SeenMerge.sameKeys(finalMap, plan.merged);
+                this._setDirty(hasPendingLocalChanges);
+            }));
+
+            if (hasPendingLocalChanges) {
+                this._syncRerunRequested = true;
+            }
+        },
+
+        // Viewed -> add shortcode to JSON. Unviewed -> delete shortcode from JSON.
+        toggle(shortcode) {
+            const willBeSeen = !this._map.has(shortcode);
+            const now = Date.now();
+
+            // 1. Optimistic immediate in-memory + DOM update (0ms UI latency)
+            if (willBeSeen) {
+                this._map.set(shortcode, now);
+            } else {
+                this._map.delete(shortcode);
+            }
+
+            document.dispatchEvent(new CustomEvent(`${CONFIG.UI_PREFIX}-sync`, {
+                detail: { shortcode, isSeen: willBeSeen }
+            }));
+
+            // 2. Atomic cross-tab locked persistence + immediate coalesced cloud sync
+            this._queueTask(() => SeenLock.withLock(async () => {
+                const freshMap = this._readFreshLocalMap();
+                if (willBeSeen) {
+                    freshMap.set(shortcode, now);
+                } else {
+                    freshMap.delete(shortcode);
+                }
+                this._map = freshMap;
+                GM_setValue(CONFIG.STORAGE_KEY, JSON.stringify(SeenMerge.toPayload(freshMap)));
+                this._setDirty(true);
+            })).then(() => {
+                this._scheduleImmediatePush();
+            });
+
+            return willBeSeen;
+        },
+
+        has(shortcode) {
+            return this._map.has(shortcode);
         }
     };
 
@@ -444,7 +1088,6 @@
                 || /^\/[^/]+\/reel\/[a-zA-Z0-9_-]+\/?$/.test(window.location.pathname);
         },
 
-        // The dedicated "Reels" tab of a profile, e.g. /username/reels/
         isProfileReelsTab() {
             return /^\/[^/]+\/reels\/?$/.test(window.location.pathname);
         }
@@ -460,8 +1103,8 @@
         apply(rightPanel) {
             try {
                 if (!PageContext.isSinglePostPermalink()) return;
-                if (rightPanel.closest('[role="dialog"]')) return; // never touch the modal
-                if (rightPanel.dataset.xivExpanded === 'true') return; // idempotent
+                if (rightPanel.closest('[role="dialog"]')) return;
+                if (rightPanel.dataset.xivExpanded === 'true') return;
 
                 const row = rightPanel.parentElement;
                 const wrapper = row ? row.parentElement : null;
@@ -472,8 +1115,6 @@
 
                 const leftPanel = Array.from(row.children).find(child => child !== rightPanel);
 
-                // Capture the media's native aspect ratio BEFORE the row/wrapper are widened —
-                // once expanded, Instagram's own layout no longer reflects its natural size.
                 this.captureAspectRatio(leftPanel);
 
                 wrapper.classList.add(`${CONFIG.UI_PREFIX}-post-wrapper`);
@@ -501,11 +1142,6 @@
             }
         },
 
-        // Captures the media column's native aspect ratio while it's still in Instagram's
-        // unmodified layout — after the row/wrapper are widened, that natural ratio can no
-        // longer be measured directly. A no-op (with a warning) if the panel can't be found or
-        // hasn't rendered yet, so a failed measurement never leaves the media at an arbitrary
-        // computed size later.
         captureAspectRatio(leftPanel) {
             if (!leftPanel) return;
             try {
@@ -524,13 +1160,6 @@
             }
         },
 
-        // Sizes the media column to fill the available space while preserving its native
-        // aspect ratio — computed directly from the available height/width rather than scaled
-        // up after the fact. This gives Instagram's carousel a real, correctly-proportioned
-        // container to fill (its own resize logic just renders the image to match), instead of
-        // a CSS transform stretched over the top of it — a transform affected the whole
-        // painted subtree, including Instagram's own overlay controls (carousel arrows,
-        // position badge, dot indicators), inflating those along with the photo.
         applyMediaSize(leftPanel, row, rightPanel) {
             if (!leftPanel || !row || !rightPanel) return;
             try {
@@ -541,9 +1170,6 @@
                 const availableWidth = row.clientWidth - rightPanel.getBoundingClientRect().width;
                 if (!availableHeight || !availableWidth) return;
 
-                // Always fill the full row height. When width is the limiting side (Instagram caps
-                // the post area), the media keeps its width and gets extra letterbox space
-                // instead of shrinking the whole panel to preserve the ratio.
                 const targetHeight = availableHeight;
                 const targetWidth = Math.min(availableWidth, targetHeight * aspectRatio);
 
@@ -558,10 +1184,6 @@
             }
         },
 
-        // Instagram's carousel derives its own height from an inline aspect-ratio spacer. If
-        // that spacer keeps the native ratio, the carousel stays shorter than the panel we just
-        // sized. Matching it to the panel makes the black area fill the full height. The
-        // original value is saved so teardown can restore it exactly.
         syncCarouselSpacer(leftPanel, width, height) {
             const spacer = leftPanel.querySelector('[style*="aspect-ratio"]');
             if (!spacer) {
@@ -690,300 +1312,6 @@
     };
 
     // =========================================================
-    // STORAGE & SYNC MODULE
-    // =========================================================
-    const Storage = {
-        data: {},
-        _lastCloudFetch: 0,
-        _taskQueue: Promise.resolve(),
-
-        async init() {
-            this.migrateLegacyNamespaces();
-            this.loadLocal();
-            this.setupCrossTabSync();
-            this.setupDirtyListener();
-
-            if (!CloudAPI.getToken()) {
-                UI.showAuthToast('GitHub Sync: Token missing. Click to add.', 'error');
-            } else {
-                this.fetchCloudBackground(true);
-            }
-        },
-
-        migrateLegacyNamespaces() {
-            const oldToken = GM_getValue(CONFIG.LEGACY_TM_TOKEN_KEY, null);
-            if (oldToken && !GM_getValue(CONFIG.TOKEN_KEY, null)) {
-                GM_setValue(CONFIG.TOKEN_KEY, oldToken);
-                this.cleanupLegacyKey(CONFIG.LEGACY_TM_TOKEN_KEY);
-            }
-
-            const oldData = GM_getValue(CONFIG.LEGACY_TM_STORAGE_KEY, null);
-            if (oldData && !GM_getValue(CONFIG.STORAGE_KEY, null)) {
-                GM_setValue(CONFIG.STORAGE_KEY, oldData);
-                this.cleanupLegacyKey(CONFIG.LEGACY_TM_STORAGE_KEY);
-            }
-        },
-
-        _queueTask(taskFn) {
-            this._taskQueue = this._taskQueue.then(taskFn).catch(e => {
-                console.error('[IG Tracker] Task queue exception', e);
-            });
-            return this._taskQueue;
-        },
-
-        async _withLock(callback) {
-            const lockKey = CONFIG.MUTEX_KEY;
-            const myId = Math.random().toString(36).substring(2, 10);
-            let attempts = 0;
-
-            while (attempts < 200) {
-                const lockStr = GM_getValue(lockKey, null);
-                let currentLock = null;
-                try { currentLock = lockStr ? JSON.parse(lockStr) : null; } catch(e) {}
-
-                const now = Date.now();
-                if (!currentLock || (now - currentLock.time > 3000)) {
-                    GM_setValue(lockKey, JSON.stringify({ id: myId, time: now }));
-                    await new Promise(r => setTimeout(r, 20));
-
-                    const verifyStr = GM_getValue(lockKey, null);
-                    let verifyLock = null;
-                    try { verifyLock = verifyStr ? JSON.parse(verifyStr) : null; } catch(e) {}
-
-                    if (verifyLock && verifyLock.id === myId) {
-                        try {
-                            return await callback();
-                        } finally {
-                            await new Promise(r => setTimeout(r, 75));
-                            GM_setValue(lockKey, null);
-                        }
-                    }
-                }
-
-                const jitter = Math.floor(Math.random() * 40) + 20;
-                await new Promise(r => setTimeout(r, jitter));
-                attempts++;
-            }
-
-            console.warn('[IG Tracker] Global mutex timeout. Forcing execution to prevent stall.');
-            return await callback();
-        },
-
-        setupDirtyListener() {
-            if (typeof GM_addValueChangeListener === 'function') {
-                GM_addValueChangeListener(CONFIG.DIRTY_KEY, (key, oldValue, newValue, remote) => {
-                    if (newValue === true && document.visibilityState === 'visible') {
-                        setTimeout(() => this.pushToCloud(), 200);
-                    }
-                });
-            }
-
-            document.addEventListener('visibilitychange', () => {
-                if (document.visibilityState === 'visible' && GM_getValue(CONFIG.DIRTY_KEY, false)) {
-                    setTimeout(() => this.pushToCloud(), 200);
-                }
-            });
-        },
-
-        async fetchCloudBackground(force = false, isFocusEvent = false) {
-            if (!CloudAPI.getToken() || CloudAPI.isRateLimited()) return;
-            const now = Date.now();
-            const lastFetch = GM_getValue(CONFIG.LAST_FETCH_KEY, 0);
-            const isDirty = GM_getValue(CONFIG.DIRTY_KEY, false);
-
-            if (!force && !isDirty) {
-                if (isFocusEvent && (now - lastFetch < CONFIG.CLOUD_FOCUS_THROTTLE_MS)) return;
-                if (!isFocusEvent && (now - lastFetch < CONFIG.CLOUD_HISTORY_THROTTLE_MS)) return;
-            }
-
-            GM_setValue(CONFIG.LAST_FETCH_KEY, now);
-
-            try {
-                const cloudData = await CloudAPI.fetch();
-                if (cloudData && Object.keys(cloudData).length > 0) {
-                    await this._queueTask(() => this._withLock(async () => {
-                        this.loadLocal();
-                        this.mergeData(cloudData);
-                    }));
-                }
-
-                if (isDirty) {
-                    await this.pushToCloud();
-                }
-            } catch (e) {
-                console.warn(`[IG Tracker] Background cloud sync failed:`, e);
-            }
-        },
-
-        loadLocal() {
-            try {
-                const rawData = GM_getValue(CONFIG.STORAGE_KEY, null);
-                if (rawData) {
-                    this.data = JSON.parse(rawData);
-                } else {
-                    this.migrateFromV2Legacy();
-                }
-            } catch (e) {
-                console.warn(`[IG Tracker] Corrupted storage. Resetting database.`);
-                this.data = {};
-            }
-        },
-
-        migrateFromV2Legacy() {
-            const rawV2 = GM_getValue(CONFIG.LEGACY_V2_STORAGE_KEY, null);
-            if (!rawV2) return;
-
-            try {
-                const dataV2 = JSON.parse(rawV2);
-                const migrated = {};
-                const now = Date.now();
-
-                dataV2.forEach(shortcode => {
-                    migrated[shortcode] = { s: true, t: now };
-                });
-
-                this.data = migrated;
-                GM_setValue(CONFIG.STORAGE_KEY, JSON.stringify(this.data));
-                this.cleanupLegacyKey(CONFIG.LEGACY_V2_STORAGE_KEY);
-            } catch(e) {
-                console.warn(`[IG Tracker] V2 legacy migration failed:`, e);
-            }
-        },
-
-        cleanupLegacyKey(key) {
-            try {
-                if (typeof GM_deleteValue === 'function' && GM_getValue(key, undefined) !== undefined) {
-                    GM_deleteValue(key);
-                }
-            } catch (e) {
-                console.warn(`[IG Tracker] Failed to clean up legacy storage key: ${key}`, e);
-            }
-        },
-
-        saveLocal() {
-            setTimeout(() => {
-                GM_setValue(CONFIG.STORAGE_KEY, JSON.stringify(this.data));
-            }, 0);
-        },
-
-        mergeData(remoteData) {
-            let changed = false;
-
-            for (const [shortcode, remoteState] of Object.entries(remoteData)) {
-                const localState = this.data[shortcode];
-
-                if (!localState || remoteState.t > localState.t) {
-                    this.data[shortcode] = remoteState;
-                    changed = true;
-
-                    document.dispatchEvent(new CustomEvent(`${CONFIG.UI_PREFIX}-sync`, {
-                        detail: { shortcode, isSeen: remoteState.s }
-                    }));
-                }
-            }
-
-            if (changed) {
-                this.saveLocal();
-            }
-        },
-
-        setupCrossTabSync() {
-            if (typeof GM_addValueChangeListener === 'function') {
-                GM_addValueChangeListener(CONFIG.STORAGE_KEY, (key, oldValue, newValue, remote) => {
-                    if (remote) {
-                        try {
-                            const newObj = JSON.parse(newValue || '{}');
-                            this.mergeData(newObj);
-                        } catch (e) {}
-                    }
-                });
-            }
-        },
-
-        async pushToCloud() {
-            if (!CloudAPI.getToken()) return 'skipped';
-            if (CloudAPI.isRateLimited()) return 'skipped';
-
-            const syncLockKey = CONFIG.SYNC_LOCK_KEY;
-            let shouldUpload = false;
-
-            await this._withLock(async () => {
-                if (Date.now() - GM_getValue(syncLockKey, 0) < 5000) {
-                    GM_setValue(CONFIG.DIRTY_KEY, true);
-                    shouldUpload = false;
-                } else {
-                    GM_setValue(syncLockKey, Date.now());
-                    GM_setValue(CONFIG.DIRTY_KEY, false);
-                    shouldUpload = true;
-                }
-            });
-
-            if (!shouldUpload) return 'queued';
-
-            try {
-                let pushing = true;
-                let loops = 0;
-
-                while (pushing && loops < CONFIG.CLOUD_PUSH_RETRY_LIMIT) {
-                    loops++;
-
-                    const latestCloudData = await CloudAPI.fetch();
-                    await this._queueTask(() => this._withLock(async () => {
-                        this.loadLocal();
-                        if (latestCloudData && Object.keys(latestCloudData).length > 0) {
-                            this.mergeData(latestCloudData);
-                        }
-                    }));
-
-                    await CloudAPI.put(CLOUD_CONFIG.PATH, this.data);
-
-                    await this._withLock(async () => {
-                        if (!GM_getValue(CONFIG.DIRTY_KEY, false)) {
-                            pushing = false;
-                        } else {
-                            GM_setValue(syncLockKey, Date.now());
-                            GM_setValue(CONFIG.DIRTY_KEY, false);
-                        }
-                    });
-                }
-
-                await this._withLock(async () => {
-                    GM_setValue(syncLockKey, 0);
-                });
-
-                return 'synced';
-            } catch (e) {
-                await this._withLock(async () => {
-                    GM_setValue(syncLockKey, 0);
-                    GM_setValue(CONFIG.DIRTY_KEY, true);
-                });
-                console.error(`[IG Tracker] Cloud push failed (will retry automatically):`, e);
-                throw e;
-            }
-        },
-
-        toggle(shortcode) {
-            const currentState = this.data[shortcode]?.s || false;
-            const newState = !currentState;
-
-            this.data[shortcode] = { s: newState, t: Date.now() };
-
-            document.dispatchEvent(new CustomEvent(`${CONFIG.UI_PREFIX}-sync`, {
-                detail: { shortcode, isSeen: newState }
-            }));
-
-            this.saveLocal();
-            GM_setValue(CONFIG.DIRTY_KEY, true);
-
-            return newState;
-        },
-
-        has(shortcode) {
-            return this.data[shortcode]?.s === true;
-        }
-    };
-
-    // =========================================================
     // UI MODULE
     // =========================================================
     const UI = {
@@ -1062,7 +1390,7 @@
                     color: inherit;
                     height: 40px;
                     width: 40px;
-                    flex-shrink: 0; /* Ensures the button never gets squished */
+                    flex-shrink: 0;
                     box-sizing: border-box;
                     align-self: center;
                     transition: transform 0.15s ease;
@@ -1079,8 +1407,6 @@
                 }
 
                 /* ----------------- POST EXPANSION (single-post permalink pages only) ----------------- */
-
-                /* Completely eliminate the hardcoded 815px wrapper limits */
                 .${CONFIG.UI_PREFIX}-post-wrapper {
                     height: clamp(${CONFIG.POST_EXPAND_MIN_HEIGHT}, ${CONFIG.POST_EXPAND_PREFERRED_HEIGHT}, ${CONFIG.POST_EXPAND_MAX_HEIGHT}) !important;
                     max-height: none !important;
@@ -1093,21 +1419,15 @@
                     width: 100% !important;
                     max-width: 100% !important;
                     align-items: stretch !important;
-                    /* The media column is explicitly sized to fill available space while
-                       keeping its aspect ratio (see PostExpander.applyMediaSize()) — it
-                       doesn't necessarily span the row's full remaining width (height is often
-                       the limiting dimension). Centering the pair keeps them adjacent rather
-                       than pinned to opposite edges with an empty gap between them. */
                     justify-content: center !important;
                 }
 
-                /* ---- STRICTLY PROTECT THE COMMENT SECTION (Right Panel) ---- */
                 @media (min-width: 768px) {
                     .${CONFIG.UI_PREFIX}-right-panel {
-                        width: fit-content !important; /* Let content dictate width naturally */
+                        width: fit-content !important;
                         min-width: 335px !important;
                         max-width: 385px !important;
-                        flex: 0 0 auto !important; /* Do not shrink, do not grow beyond limits. Fixes the squish bug. */
+                        flex: 0 0 auto !important;
                         height: 100% !important;
                         display: flex !important;
                         flex-direction: column !important;
@@ -1266,9 +1586,6 @@
         },
 
         injectGridUI(linkEl, shortcode) {
-            // Deliberately does NOT force position on the link: Instagram's own hover stats are
-            // anchored to the grid cell, and re-anchoring them to the link squeezed them and
-            // collapsed our overlay. The wrapper anchors to the same positioned cell instead.
             const isSeen = Storage.has(shortcode);
 
             const wrapper = document.createElement('div');
@@ -1296,9 +1613,6 @@
             Hider.markViewedNow(linkEl, isSeen);
         },
 
-        // Warns once if an overlay doesn't line up with its thumbnail, so a future Instagram
-        // layout change is reported clearly instead of silently hiding the checkmarks.
-        // Reads only (no writes) to avoid layout thrashing.
         verifyGridGeometry(links) {
             try {
                 if (this._geometryWarned) return;
@@ -1311,7 +1625,7 @@
 
                     const w = wrapper.getBoundingClientRect();
                     const m = media.getBoundingClientRect();
-                    if (!m.width || !m.height) return false; // not rendered yet — can't judge
+                    if (!m.width || !m.height) return false;
 
                     return Math.abs(w.width - m.width) > tolerance
                         || Math.abs(w.height - m.height) > tolerance
@@ -1374,9 +1688,6 @@
 
     // =========================================================
     // PROFILE GRID HIDER MODULE
-    // Two glass pills above a profile's posts: one hides Reels, one hides viewed posts.
-    // Hidden posts are removed from the grid layout so the rest reflow, and loading
-    // continues until something visible turns up.
     // =========================================================
     const Hider = (() => {
         const FILTER_NAMES = Object.keys(HIDER.FILTERS);
@@ -1395,10 +1706,6 @@
             e.stopPropagation();
         };
 
-        const setText = (el, text) => {
-            if (el.textContent !== text) el.textContent = text;
-        };
-
         const isTypingTarget = (target) => (
             target instanceof HTMLElement &&
             (target.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName))
@@ -1408,9 +1715,6 @@
             Boolean(window.matchMedia) && window.matchMedia('(prefers-reduced-motion: reduce)').matches
         );
 
-        // =========================================================
-        // STATE (per tab load, intentionally not persisted)
-        // =========================================================
         const filters = Object.fromEntries(FILTER_NAMES.map(name => [name, false]));
         let pillBar = null;
         let gridObserver = null;
@@ -1442,9 +1746,6 @@
             else delete root.dataset[attr];
         };
 
-        // =========================================================
-        // SESSION STATE (which Reels the user uncovered this tab session)
-        // =========================================================
         const getReelID = (href) => {
             const match = href.match(/\/reels?\/([^\/?#]+)/);
             return match ? match[1] : null;
@@ -1473,9 +1774,6 @@
             saveSessionRevealedSet(state);
         };
 
-        // =========================================================
-        // THEME OBSERVER (Detects manual IG dark mode toggles)
-        // =========================================================
         const syncThemeState = () => {
             const html = document.documentElement;
             let theme = null;
@@ -1523,11 +1821,6 @@
             observeBody();
         };
 
-        // =========================================================
-        // GRID STRUCTURE (rows/cells, used when a toggle removes posts)
-        // =========================================================
-
-        // A "cell" is the direct child of a grid row that wraps one post link.
         const findGridCell = (link) => {
             const row = link.closest(HIDER.SELECTORS.GRID_ROW);
             if (row) {
@@ -1543,14 +1836,11 @@
             return link.parentElement;
         };
 
-        // Writes a root CSS variable only when it changed, to avoid needless style churn.
         const setRootVar = (name, value) => {
             const root = document.documentElement;
             if (root.style.getPropertyValue(name) !== value) root.style.setProperty(name, value);
         };
 
-        // Instagram picks the column count from the window width, so read it from the
-        // real rows. The last row is usually partial, so it is skipped when others exist.
         const measureGridColumns = (container) => {
             const rows = Array.from(container.children).filter(row => row.dataset.xivGridRow === 'true');
             if (rows.length === 0) return 0;
@@ -1559,8 +1849,6 @@
             return Math.max(...fullRows.map(row => row.children.length));
         };
 
-        // Reads Instagram's native spacing. Must run BEFORE the first toggle is applied,
-        // because a toggle zeroes the cell margins it would be measuring.
         const captureGridGaps = () => {
             try {
                 const link = document.querySelector(HIDER.SELECTORS.POST_LINKS);
@@ -1589,7 +1877,6 @@
             }
         };
 
-        // Marks the grid container and its rows so CSS can flatten them into one grid.
         const syncGridStructure = () => {
             const containers = new Set();
 
@@ -1619,16 +1906,12 @@
             }
         };
 
-        // True when a toggle that is switched on is currently hiding this post's cell.
         const isLinkHidden = (link) => {
             const cell = findGridCell(link);
             if (!cell) return false;
             return FILTER_NAMES.some(name => filters[name] && cell.dataset[HIDER.FILTERS[name].CELL_ATTR] === 'true');
         };
 
-        // Keeps what you are looking at in place when posts above or around it appear or vanish:
-        // the first post that is on screen and still visible after the change is the reference,
-        // and the page is scrolled by however far it moved.
         const keepScrollAnchored = (before) => {
             for (const [cell, oldRect] of before) {
                 if (oldRect.bottom <= 0) continue;
@@ -1641,8 +1924,6 @@
             }
         };
 
-        // FLIP: records where nearby posts are, applies the change, then slides each post
-        // from its old spot to its new one so the grid reflows smoothly instead of snapping.
         const reflowGridSmoothly = (applyChange) => {
             if (prefersReducedMotion() || typeof Element.prototype.animate !== 'function') {
                 applyChange();
@@ -1655,7 +1936,6 @@
             for (const cell of document.querySelectorAll(HIDER.SELECTORS.GRID_CELLS)) {
                 if (before.size >= HIDER.LIMITS.REFLOW_MAX_CELLS) break;
                 const rect = cell.getBoundingClientRect();
-                // Zero-size cells are already hidden; nothing to slide.
                 if (rect.width > 0 && rect.bottom > -viewH && rect.top < viewH * 2) before.set(cell, rect);
             }
 
@@ -1664,7 +1944,7 @@
 
             before.forEach((oldRect, cell) => {
                 const newRect = cell.getBoundingClientRect();
-                if (newRect.width === 0) return; // this one just got hidden
+                if (newRect.width === 0) return;
                 const dx = oldRect.left - newRect.left;
                 const dy = oldRect.top - newRect.top;
                 if (Math.abs(dx) < 1 && Math.abs(dy) < 1) return;
@@ -1676,17 +1956,11 @@
             });
         };
 
-        // =========================================================
-        // AUTO-LOAD (keeps Instagram loading while every loaded post is hidden)
-        // =========================================================
         const cancelAutoLoad = () => {
             clearTimeout(autoLoad.timer);
             autoLoad.timer = null;
         };
 
-        // While everything loaded is hidden the grid collapses and the page may be too short to
-        // scroll, so Instagram never gets a scroll to load the next batch. The runway gives the
-        // grid temporary height so the page can scroll again; it is removed once loading is done.
         const setRunway = (enabled) => {
             if (autoLoad.runway === enabled) return;
             autoLoad.runway = enabled;
@@ -1709,20 +1983,16 @@
             const startY = window.scrollY;
             const startX = window.scrollX;
 
-            // Level 1: a 1px jiggle that fires scroll events without moving the view.
             if (stallLevel < HIDER.LIMITS.AUTOLOAD_HOP_AFTER_STALLS && !autoLoad.runway) {
                 window.scrollBy({ top: 1, behavior: 'instant' });
-                // Hidden tabs never paint frames, so a timer stands in for the animation frame there.
                 const afterFrame = document.hidden ? (fn) => setTimeout(fn, 0) : requestAnimationFrame;
                 afterFrame(() => window.scrollTo({ left: startX, top: startY, behavior: 'instant' }));
                 return;
             }
 
-            // Level 2: hop to the page bottom to trip Instagram's loader, then return.
             const maxY = document.documentElement.scrollHeight - window.innerHeight;
             window.scrollTo({ left: startX, top: maxY, behavior: 'instant' });
             setTimeout(() => {
-                // Only restore if the user has not scrolled in the meantime.
                 if (Math.abs(window.scrollY - maxY) < 2) {
                     window.scrollTo({ left: startX, top: startY, behavior: 'instant' });
                 }
@@ -1738,7 +2008,6 @@
             const lastVisible = visibleLinks[visibleLinks.length - 1];
             const container = document.querySelector(HIDER.SELECTORS.GRID_CONTAINER);
 
-            // With nothing visible yet, measure from the top of the grid instead.
             const anchor = lastVisible || container;
             if (!anchor) return;
             const anchorRect = anchor.getBoundingClientRect();
@@ -1752,14 +2021,12 @@
                     autoLoad.stalls = 0;
                     autoLoad.hiddenOnlyBatches = visibleGrew ? 0 : autoLoad.hiddenOnlyBatches + 1;
                 } else if (!document.hidden) {
-                    // A hidden tab cannot tell us whether loading stalled, so only visible readings count.
                     autoLoad.stalls++;
                 }
             }
             autoLoad.lastTotal = links.length;
             autoLoad.lastVisible = visibleLinks.length;
 
-            // Enough visible content is on screen: nothing to do.
             if (anchorBottom > window.innerHeight * HIDER.LIMITS.AUTOLOAD_VIEWPORT_FACTOR) {
                 autoLoad.nudged = false;
                 autoLoad.stalls = 0;
@@ -1776,15 +2043,12 @@
                 return;
             }
 
-            // Nothing new is loading (the end of the profile). Wait for the next page change.
             if (autoLoad.stalls >= HIDER.LIMITS.AUTOLOAD_MAX_STALLS) {
                 setRunway(false);
                 log('AutoLoad', 'No new posts loading; going idle until the page changes.');
                 return;
             }
 
-            // Give the page room to scroll first, and let one frame render before hopping, so
-            // Instagram sees its "load more" trigger leave and re-enter the viewport.
             if (!autoLoad.runway) {
                 setRunway(true);
                 scheduleAutoLoad();
@@ -1819,17 +2083,12 @@
             scheduleAutoLoad();
         };
 
-        // =========================================================
-        // TOGGLES
-        // =========================================================
         const setFilter = (name, enabled) => {
             if (!(name in filters) || filters[name] === enabled) return;
 
             const wasFlattened = anyFilterActive();
             filters[name] = enabled;
 
-            // Spacing must be measured before the first toggle changes the layout, and the
-            // rows marked first so the whole change happens in one smooth step, not two.
             if (enabled && !wasFlattened) {
                 captureGridGaps();
                 trySyncGridStructure();
@@ -1849,9 +2108,6 @@
 
         const toggleFilter = (name) => setFilter(name, !filters[name]);
 
-        // =========================================================
-        // VIEWED POSTS (the marker tells us which posts are viewed)
-        // =========================================================
         const markViewedCell = (link, isSeen) => {
             const cell = findGridCell(link);
             if (!cell) return;
@@ -1859,7 +2115,6 @@
             else delete cell.dataset.xivViewedCell;
         };
 
-        // New grid thumbnails are marked before they are ever painted, so a viewed post never flashes.
         const markViewedNow = (link, isSeen) => {
             try {
                 if (!isGridActive()) return;
@@ -1870,8 +2125,6 @@
             }
         };
 
-        // Changes to existing thumbnails (a click, or a sync from another device) are batched
-        // into one frame so a burst of cloud updates reflows the grid once, not once per post.
         const pendingViewedMarks = new Map();
         let viewedFlushQueued = false;
 
@@ -1902,10 +2155,6 @@
             requestAnimationFrame(flushViewedMarks);
         };
 
-        // =========================================================
-        // ROUTING & PERFORMANCE-SCOPED OBSERVER
-        // =========================================================
-        // A post opened as a pop-up keeps the profile grid mounted behind it, so the grid still counts as active.
         const isGridActive = () => postOverlayOpen || isProfileGridRoute();
 
         const isGridMounted = () => {
@@ -1915,15 +2164,11 @@
 
         const isProfileGridRoute = () => {
             const parts = window.location.pathname.split('/').filter(Boolean);
-
-            // Exactly /username/ (one path segment). Excludes /username/reels/,
-            // /username/tagged/, and /reels/12345/.
             if (parts.length !== 1) return false;
             const reservedRoots = ['explore', 'direct', 'stories', 'reels', 'about', 'developer', 'language'];
             return !reservedRoots.includes(parts[0]);
         };
 
-        // The pills' own updates (and inserting their holders) must not trigger another scan.
         const isOwnMutation = (mutation) => {
             if (!pillBar) return false;
             const { anchor, lane } = pillBar;
@@ -1932,8 +2177,6 @@
             return changed.every(node => node === anchor || node === lane);
         };
 
-        // Some pop-ups (followers, following) never change the URL, so the only sign is the dialog itself.
-        // The pills sit above the page, so they step aside while any dialog is open.
         let dialogSyncQueued = false;
 
         const syncDialogState = () => {
@@ -1951,7 +2194,6 @@
         const connectGridObserver = () => {
             if (gridObserver) return;
 
-            // Attached to body so it survives React replacing the <main> container on navigation.
             gridObserver = new MutationObserver((mutations) => {
                 if (mutations.some(m => (m.addedNodes.length > 0 || m.removedNodes.length > 0) && !isOwnMutation(m))) scheduleDialogSync();
                 if (mutations.some(m => m.addedNodes.length > 0 && !isOwnMutation(m))) scheduleScan();
@@ -1977,9 +2219,6 @@
             });
         };
 
-        // Opening a post pops it up over the profile (the URL changes, the grid stays). Treating that as
-        // leaving the profile would un-hide everything behind the pop-up and re-hide it on close, so
-        // while the grid is still mounted we keep every filter exactly as it is.
         const handlePostOverlayRoute = () => {
             if (!HIDER.FEATURES.KEEP_GRID_UNDER_POST_MODAL || !profilePath) return false;
 
@@ -2005,7 +2244,6 @@
 
             if (handlePostOverlayRoute()) return;
 
-            // Clean reset to avoid holding dead DOM references.
             disconnectGridObserver();
             resetAutoLoad();
 
@@ -2016,7 +2254,6 @@
                 connectGridObserver();
                 scheduleDialogSync();
 
-                // Staggered rescans catch React's asynchronous rendering.
                 scheduleScan();
                 HIDER.TIMING.ROUTE_RESCAN_MS.forEach(ms => setTimeout(scheduleScan, ms));
                 restoreRevealedReels();
@@ -2063,13 +2300,11 @@
 
             document.addEventListener('visibilitychange', () => {
                 if (document.hidden) return;
-                // Back on the tab: whatever stalled while it was hidden gets a fresh start.
                 autoLoad.stalls = 0;
                 autoLoad.backgroundNudges = 0;
                 scheduleAutoLoad();
             });
 
-            // Instagram changes the column count with window width; rescan so the grid follows.
             window.addEventListener('resize', () => {
                 schedulePillPosition();
                 if (!anyFilterActive()) return;
@@ -2077,13 +2312,9 @@
                 resizeTimer = setTimeout(scheduleScan, HIDER.TIMING.RESIZE_DEBOUNCE_MS);
             }, { passive: true });
 
-            // The pills follow the page while it scrolls, then stay pinned at the top.
             window.addEventListener('scroll', schedulePillPosition, { passive: true });
         };
 
-        // =========================================================
-        // REEL COVERS (per-Reel cover and reveal button)
-        // =========================================================
         const createSVGPath = (className, pathData) => {
             const path = document.createElementNS(SVG_NS, 'path');
             path.setAttribute('class', className);
@@ -2091,9 +2322,6 @@
             return path;
         };
 
-        // One icon holds both states (a "shown" and a "hidden" glyph inside a shared frame).
-        // CSS fades and turns the glyphs according to the surrounding state, so a change is a
-        // morph, not a swap. Size comes from CSS (.xiv-reel-icon).
         const createStateIcon = (glyphSetName) => {
             const glyphs = HIDER.GLYPHS[glyphSetName];
             const svg = document.createElementNS(SVG_NS, 'svg');
@@ -2120,7 +2348,6 @@
             const isCurrentlyHidden = reelLink.dataset.xivReelState === 'hidden';
             const willBeHidden = forceHidden !== null ? forceHidden : !isCurrentlyHidden;
 
-            // The button's icon follows this attribute through CSS.
             reelLink.dataset.xivReelState = willBeHidden ? 'hidden' : 'revealed';
 
             if (!skipSessionUpdate) {
@@ -2131,7 +2358,6 @@
         const createOverlay = (reelLink) => {
             reelLink.dataset.xivOverlayInjected = 'true';
 
-            // Tag the grid cell so the Reels toggle can drop it from layout.
             const cell = findGridCell(reelLink);
             if (cell) cell.dataset.xivReelCell = 'true';
 
@@ -2140,12 +2366,10 @@
             const startRevealed = reelID && sessionState.has(reelID);
             reelLink.dataset.xivReelState = startRevealed ? 'revealed' : 'hidden';
 
-            // 1. Solid color cover layer
             const coverLayer = document.createElement('div');
             coverLayer.className = 'xiv-reel-cover-layer';
             coverLayer.addEventListener('click', haltEvent);
 
-            // 2. Interactive toggle button
             const toggleBtn = document.createElement('button');
             toggleBtn.className = 'xiv-reel-toggle-btn';
             toggleBtn.type = 'button';
@@ -2171,7 +2395,6 @@
                 }
             });
 
-            // The grid is located even with every toggle off: toggles flatten it, and the lane is placed right before it.
             if (anyFilterActive() || !document.querySelector(HIDER.SELECTORS.GRID_CONTAINER)) trySyncGridStructure();
             if (anyFilterActive()) scheduleAutoLoad();
 
@@ -2180,7 +2403,6 @@
             schedulePillPosition();
         };
 
-        // Coalesces bursts of mutations into one scan per frame.
         const scheduleScan = () => {
             if (scanQueued) return;
             scanQueued = true;
@@ -2190,15 +2412,11 @@
             });
         };
 
-        // =========================================================
-        // PILL PLACEMENT: rides above the posts, then pins to the top of the screen
-        // =========================================================
         const getRootFontPx = () => {
             const computed = parseFloat(getComputedStyle(document.documentElement).fontSize);
             return Number.isFinite(computed) && computed > 0 ? computed : HIDER.LAYOUT.ROOT_FALLBACK_FONT_PX;
         };
 
-        // If Instagram shows a fixed bar across the top (narrow windows), the pills pin just below it.
         const findTopHeaderBottomPx = () => {
             const maxHeaderHeight = window.innerHeight * HIDER.LIMITS.TOP_BAR_MAX_HEIGHT_RATIO;
             let lowestBottom = 0;
@@ -2219,7 +2437,6 @@
             return lowestBottom;
         };
 
-        // Where the posts start: the reserved lane first, then the tab row, then the page itself.
         const resolvePostsAnchorBox = () => {
             const candidates = [
                 [pillBar.lane.isConnected ? pillBar.lane : null, 'top'],
@@ -2235,7 +2452,6 @@
             return null;
         };
 
-        // Centers the pills in their lane so the space above and below them is equal, whatever the font size.
         const getCenteredLaneOffsetPx = (rootFont) => {
             const laneHeight = pillBar.lane.offsetHeight;
             const pillHeight = pillBar.row.offsetHeight;
@@ -2254,7 +2470,6 @@
             const naturalTop = box.startY + getCenteredLaneOffsetPx(rootFont);
             const stickyTop = findTopHeaderBottomPx() + (HIDER.LAYOUT.STICKY_TOP_MIN_REM * rootFont);
 
-            // The pills follow the lane until the lane would scroll past the sticky line, then hold there.
             const isDocked = naturalTop <= stickyTop + 1;
             const top = Math.max(stickyTop, naturalTop);
 
@@ -2278,10 +2493,6 @@
             dockRafId = requestAnimationFrame(applyPillPositionNow);
         };
 
-        // =========================================================
-        // FLOATING PILLS
-        // =========================================================
-        // Fades the caption in when its text changes (count went up or down, or the toggle flipped).
         const swapCaption = (el, text) => {
             if (el.textContent === text) return;
             el.textContent = text;
@@ -2292,15 +2503,11 @@
             );
         };
 
-        // Slots open and close with a width animation (see .xiv-pill-slot in the styles).
         const setSlotOpen = (slot, open) => {
             const value = String(open);
             if (slot.dataset.xivOpen !== value) slot.dataset.xivOpen = value;
         };
 
-        // The caption under the label always says something ("All shown", "27 hidden"), so the pill has no
-        // empty space. Its width remembers the longest text it has shown, so the pill never changes size
-        // between On and Off and only ever grows when a count gets longer.
         const updateCaption = (name) => {
             const refs = pillBar.refs[name];
             const spec = HIDER.FILTERS[name];
@@ -2317,11 +2524,8 @@
             refs.toggle.setAttribute('aria-label', hiddenCount > 0 ? `${spec.ARIA}, ${spec.count(hiddenCount)}` : spec.ARIA);
         };
 
-        // The Resume button lives on one pill only: the first toggle that is switched on.
         const getResumeOwner = () => FILTER_NAMES.find(name => filters[name]) || null;
 
-        // The pills are only useful where there are posts to filter. A private, empty or unavailable
-        // profile has none, so this needs no language-dependent text matching.
         const syncPostPresence = () => {
             const hasPosts = Boolean(document.querySelector(HIDER.SELECTORS.POST_LINKS));
             setRootFlag('xivHasPosts', hasPosts);
@@ -2333,11 +2537,9 @@
             const resumeOwner = getResumeOwner();
 
             FILTER_NAMES.forEach(name => {
-                const { pill, toggle, resumeSlot, resume } = pillBar.refs[name];
+                const { pill, toggle, resumeSlot } = pillBar.refs[name];
                 const isHiding = filters[name];
 
-                // "On" means the posts are visible, so the switch and its word are the opposite of hiding.
-                // Icon, knob position and On/Off word all change with these attributes, so state never relies on color alone.
                 pill.dataset.xivOn = String(!isHiding);
                 pill.dataset.xivHiding = String(isHiding);
                 toggle.setAttribute('aria-checked', String(!isHiding));
@@ -2347,7 +2549,6 @@
             });
         };
 
-        // A collapsible area of a pill: grows from zero width when opened, shrinks when closed.
         const createSlot = (...children) => {
             const slot = document.createElement('div');
             slot.className = 'xiv-pill-slot';
@@ -2366,7 +2567,6 @@
         };
 
         const createGlassLayers = () => {
-            // Decorative glass depth layers (same stack as the Media Downloader button).
             const glass = document.createElement('div');
             glass.className = 'xiv-pill-glass';
             glass.setAttribute('aria-hidden', 'true');
@@ -2378,7 +2578,6 @@
             return glass;
         };
 
-        // Glass switch: the knob slides while the On/Off words crossfade at opposite ends.
         const createSwitchTrack = () => {
             const track = document.createElement('span');
             track.className = 'xiv-pill-track';
@@ -2428,14 +2627,11 @@
             caption.textContent = HIDER.TEXT.CAPTION_SHOWN;
             caption.style.minWidth = `${HIDER.LIMITS.CAPTION_RESERVE_CHARS}ch`;
 
-            // Title and caption stack, like the title and subtitle of a settings row.
             const textColumn = document.createElement('span');
             textColumn.className = 'xiv-pill-text';
             textColumn.append(label, caption);
 
             toggle.append(icon, textColumn);
-
-            // Resume button (only shown when the circuit breaker pauses auto-loading)
 
             const resume = document.createElement('button');
             resume.type = 'button';
@@ -2446,11 +2642,8 @@
             const resumeSlot = createSlot(resume);
             const track = createSwitchTrack();
 
-            // Order on screen: icon and two-line text on the left, the Resume button when needed, the switch pinned right.
             pill.append(createGlassLayers(), toggle, resumeSlot, track);
 
-            // Every part of the pill toggles it, except the Resume button.
-            // (Keyboard users still reach the inner switch button, whose click bubbles up to here.)
             pill.addEventListener('click', (e) => {
                 if (e.target instanceof Element && e.target.closest('.xiv-pill-resume')) return;
                 toggleFilter(name);
@@ -2460,8 +2653,6 @@
         };
 
         const createPillBar = () => {
-            // The pills live in a fixed anchor on <body>, so no Instagram container can clip or offset them.
-            // The anchor's position is computed by schedulePillPosition().
             const anchor = document.createElement('div');
             anchor.id = HIDER.IDS.PILL_ANCHOR;
             anchor.className = HIDER.IDS.PILL_ANCHOR;
@@ -2477,8 +2668,6 @@
             });
             anchor.appendChild(row);
 
-            // The lane is an empty strip in the page, between the profile info and the posts,
-            // that reserves room for the pills and marks where they start.
             const lane = document.createElement('div');
             lane.className = HIDER.IDS.PILL_LANE;
             lane.setAttribute('aria-hidden', 'true');
@@ -2488,7 +2677,6 @@
             updatePills();
         };
 
-        // Puts the lane directly before the post grid, and puts it back if Instagram re-renders the page.
         const attachPillLane = () => {
             if (!pillBar) return;
 
@@ -2507,9 +2695,6 @@
             schedulePillPosition();
         };
 
-        // =========================================================
-        // KEYBOARD SHORTCUTS (Alt + H cover/uncover Reels, Alt + Shift + H/V toggle a pill)
-        // =========================================================
         const bulkToggleReels = () => {
             const allReels = document.querySelectorAll(HIDER.SELECTORS.ALL_INJECTED_REELS);
             if (allReels.length === 0) return;
@@ -2549,16 +2734,12 @@
             });
         };
 
-        // =========================================================
-        // STYLING (returned as text; the main style block injects it once)
-        // =========================================================
         const buildCss = () => {
             const flattenScope = 'html[data-xiv-profile-grid="true"][data-xiv-flatten="true"]';
             const reelScope = 'html[data-xiv-profile-grid="true"][data-xiv-remove-reels="true"]';
             const viewedScope = 'html[data-xiv-profile-grid="true"][data-xiv-hide-viewed="true"]';
 
             return `
-            /* --- DEFAULT (LIGHT MODE) --- */
             :root {
                 --xiv-reel-cover-bg: ${HIDER.THEME.LIGHT.COVER_BG};
                 --xiv-reel-btn-bg: ${HIDER.THEME.LIGHT.BTN_BG};
@@ -2575,7 +2756,6 @@
                 --xiv-dur-l: ${HIDER.MOTION.LONG};
             }
 
-            /* --- OS DARK MODE (Fallback) --- */
             @media (prefers-color-scheme: dark) {
                 html:not([data-xiv-theme="light"]) {
                     --xiv-reel-cover-bg: ${HIDER.THEME.DARK.COVER_BG};
@@ -2589,7 +2769,6 @@
                 }
             }
 
-            /* --- MANUAL DARK MODE --- */
             html[data-xiv-theme="dark"] {
                 --xiv-reel-cover-bg: ${HIDER.THEME.DARK.COVER_BG} !important;
                 --xiv-reel-btn-bg: ${HIDER.THEME.DARK.BTN_BG} !important;
@@ -2601,13 +2780,11 @@
                 --xiv-pill-track-on-bg: ${HIDER.THEME.DARK.TRACK_ON_BG} !important;
             }
 
-            /* Scoped using :is() to prevent comma selector leakage */
             html[data-xiv-profile-grid="true"] :is(${HIDER.SELECTORS.MAIN_CONTAINER}) a:is([href*="/reel/"], [href*="/reels/"]):has(img, video) {
                 position: relative !important;
                 display: block;
             }
 
-            /* --- SOLID COVER LAYER --- */
             .xiv-reel-cover-layer {
                 position: absolute;
                 inset: 0;
@@ -2618,7 +2795,6 @@
                 cursor: default !important;
             }
 
-            /* --- TOGGLE BUTTON BASE --- */
             .xiv-reel-toggle-btn {
                 position: absolute;
                 bottom: 0.5rem;
@@ -2645,7 +2821,6 @@
                 filter: brightness(1.2);
             }
 
-            /* --- STATE: HIDDEN --- */
             html[data-xiv-profile-grid="true"] a[data-xiv-reel-state="hidden"] .xiv-reel-cover-layer {
                 opacity: 1;
                 pointer-events: auto;
@@ -2655,7 +2830,6 @@
                 opacity: 1;
             }
 
-            /* --- STATE: REVEALED --- */
             html[data-xiv-profile-grid="true"] a[data-xiv-reel-state="revealed"] .xiv-reel-cover-layer {
                 opacity: 0;
                 pointer-events: none;
@@ -2669,15 +2843,12 @@
                 opacity: 1;
             }
 
-            /* Disable completely when off route */
             html:not([data-xiv-profile-grid="true"]) .xiv-reel-cover-layer,
             html:not([data-xiv-profile-grid="true"]) .xiv-reel-toggle-btn {
                 display: none !important;
             }
 
-            /* --- HIDING: flatten rows into one grid so the remaining posts reflow --- */
             ${flattenScope} [data-xiv-grid-container="true"] {
-                /* Scroll position is corrected by the script (see reflowGridSmoothly), so the browser must not also adjust it */
                 overflow-anchor: none;
                 display: grid !important;
                 grid-template-columns: repeat(var(--xiv-grid-columns, ${HIDER.LAYOUT.GRID_COLUMNS}), minmax(0, 1fr));
@@ -2701,7 +2872,6 @@
                 display: none !important;
             }
 
-            /* --- REEL ICON: one frame, two glyphs that crossfade with state --- */
             .xiv-reel-icon {
                 display: block;
                 flex: none;
@@ -2721,7 +2891,6 @@
                 opacity: 0;
             }
 
-            /* Pill icons: the "shown" glyph while posts are visible, the "hidden" glyph while they are hidden */
             .xiv-pill[data-xiv-hiding="true"] .xiv-reel-glyph-shown,
             html[data-xiv-profile-grid="true"] a[data-xiv-reel-state="revealed"] .xiv-reel-glyph-shown {
                 transform: rotate(90deg) scale(0.5);
@@ -2734,14 +2903,10 @@
                 opacity: 1;
             }
 
-            /* --- HIDING: temporary scroll room while every loaded post is hidden --- */
             ${flattenScope}[data-xiv-runway="true"] [data-xiv-grid-container="true"] {
                 min-height: ${HIDER.LIMITS.RUNWAY_VH}vh;
             }
 
-            /* --- FLOATING PILL --- */
-            /* Lane: empty strip in the page between the profile info and the posts. The pill rides here
-               while you scroll, then pins to the top of the screen (see applyPillPositionNow). */
             .xiv-pill-lane {
                 height: ${HIDER.LAYOUT.PILL_LANE_HEIGHT_REM}rem;
                 pointer-events: none;
@@ -2752,7 +2917,6 @@
                 display: none;
             }
 
-            /* Anchor: fixed to the screen and moved with a transform; it ignores clicks itself. */
             html[data-xiv-dialog-open="true"] .xiv-pill-anchor {
                 opacity: 0;
                 visibility: hidden;
@@ -2775,7 +2939,6 @@
                 display: flex;
                 flex-wrap: wrap;
                 align-items: center;
-                /* Settings-row layout: icon and label on the left, the switch pinned to the right */
                 justify-content: space-between;
                 gap: 0.25rem 0;
                 max-width: calc(100vw - 1.5rem);
@@ -2783,9 +2946,6 @@
                 border: 0.0625rem solid transparent;
                 border-radius: 62rem;
                 color: var(--xiv-pill-text);
-
-                /* Before it is pinned: no surface at all, so it reads as part of the page.
-                   Both states list the same effects so every one of them can animate. */
                 background-color: transparent;
                 backdrop-filter: blur(0rem) saturate(100%) brightness(1);
                 -webkit-backdrop-filter: blur(0rem) saturate(100%) brightness(1);
@@ -2800,7 +2960,6 @@
                 user-select: none;
                 -webkit-user-select: none;
                 font: 600 clamp(0.75rem, 1.3vw, 0.875rem)/1.2 system-ui, -apple-system, 'Segoe UI', sans-serif;
-
                 transition:
                     background-color var(--xiv-dur-m) var(--xiv-ease),
                     backdrop-filter var(--xiv-dur-m) var(--xiv-ease),
@@ -2809,7 +2968,6 @@
                     color var(--xiv-dur-s) var(--xiv-ease);
             }
 
-            /* Pinned at the top of the screen: the surface turns into liquid glass */
             .xiv-pill[data-xiv-docked="true"] {
                 background-color: var(--xiv-pill-bg);
                 backdrop-filter: blur(0.5rem) saturate(180%) brightness(1.1);
@@ -2824,10 +2982,7 @@
                     0 0.15rem 0.4rem        rgba(0, 0, 0, 0.20);
             }
 
-            /* Row: holds both pills side by side, centers them on the posts, and fades them out
-               when you leave a profile page. */
             .xiv-pill-row {
-                /* Equal-width columns: the shorter pill stretches to match the longer one */
                 display: grid;
                 grid-auto-flow: column;
                 grid-auto-columns: 1fr;
@@ -2845,7 +3000,6 @@
                     visibility 0s linear 0s;
             }
 
-            /* On very narrow screens the pills stack instead of overflowing */
             @media (max-width: 30rem) {
                 .xiv-pill-row {
                     grid-auto-flow: row;
@@ -2863,7 +3017,6 @@
                     visibility 0s linear var(--xiv-dur-m);
             }
 
-            /* Clipped container for all glass layers */
             .xiv-pill-glass {
                 position: absolute;
                 inset: 0;
@@ -2873,7 +3026,6 @@
                 pointer-events: none;
             }
 
-            /* Gradient border ring */
             .xiv-pill-glass::before {
                 content: '';
                 position: absolute;
@@ -2893,7 +3045,6 @@
                 z-index: 5;
             }
 
-            /* Top glare */
             .xiv-pill-glass::after {
                 content: '';
                 position: absolute;
@@ -2961,7 +3112,6 @@
                 z-index: 4;
             }
 
-            /* The glass layers are invisible until the pill is pinned, then fade in as the plain surface fades out */
             .xiv-pill-glass::before,
             .xiv-pill-glass::after,
             .xiv-pill-glass-lens,
@@ -2981,13 +3131,11 @@
                 opacity: 1;
             }
 
-            /* Controls sit above all glass layers */
             .xiv-pill > :is(button, span, div:not(.xiv-pill-glass)) {
                 position: relative;
                 z-index: 6;
             }
 
-            /* --- MAIN SWITCH BUTTON (no hover effect, keyboard focus only) --- */
             .xiv-pill-switch,
             .xiv-pill-resume {
                 display: inline-flex;
@@ -3042,7 +3190,6 @@
                 text-shadow: 0 0 0.25rem rgba(0, 0, 0, 0.45);
             }
 
-            /* --- GLASS SWITCH --- */
             .xiv-pill-track {
                 position: relative;
                 display: inline-block;
@@ -3052,7 +3199,6 @@
                 margin: 0 0.5rem 0 0.75rem;
                 border-radius: 62rem;
                 background-color: var(--xiv-pill-track-bg);
-                /* Recessed groove: dark inner top edge, light inner bottom edge */
                 box-shadow:
                     inset 0 0.1rem 0.25rem rgba(0, 0, 0, 0.35),
                     inset 0 -0.06rem 0 rgba(255, 255, 255, 0.28),
@@ -3064,7 +3210,6 @@
                 background-color: var(--xiv-pill-track-on-bg);
             }
 
-            /* Both words always exist; the one for the current state fades in at its end of the track */
             .xiv-pill-state {
                 position: absolute;
                 top: 50%;
@@ -3126,7 +3271,6 @@
                 filter: brightness(0.94);
             }
 
-            /* --- COLLAPSIBLE SLOTS: the pill stretches and shrinks smoothly --- */
             .xiv-pill-slot {
                 display: grid;
                 grid-template-columns: 0fr;
@@ -3189,9 +3333,6 @@
             `;
         };
 
-        // =========================================================
-        // START (each feature starts independently)
-        // =========================================================
         const safeInit = (name, fn) => {
             try {
                 fn();
@@ -3223,17 +3364,16 @@
         },
 
         bindEvents() {
-            document.addEventListener('visibilitychange', () => {
-                if (document.visibilityState === 'visible') {
-                    Storage.fetchCloudBackground(false, true);
-                }
+            // Pulls fresh remote state immediately on window focus as well as tab visibility
+            window.addEventListener('focus', () => {
+                Storage.fetchCloudBackground(false, true).catch(() => {});
             });
 
             setInterval(() => {
                 if (document.visibilityState === 'visible') {
-                    Storage.fetchCloudBackground(false, false);
+                    Storage.fetchCloudBackground(false, false).catch(() => {});
                 }
-            }, CONFIG.CLOUD_HISTORY_THROTTLE_MS);
+            }, CONFIG.CLOUD_POLL_INTERVAL_MS);
         },
 
         startScanner() {
@@ -3331,8 +3471,6 @@
                         existingBtn.dataset.shortcode = shortcode;
                         UI.renderActionIcon(existingBtn, Storage.has(shortcode), existingBtn.dataset.svgClass || '');
                     }
-                    // Instagram can reuse the same elements on Back/Forward after teardown cleared
-                    // our layout state — the expansion must be rebuilt even though the button exists.
                     this.applyPostLayout(svg);
                     return;
                 }
@@ -3343,8 +3481,6 @@
             });
         },
 
-        // Precision layout fixes for the action bar and right panel. Idempotent, so it is safe
-        // to call for both freshly injected and already-injected action bars.
         applyPostLayout(svg) {
             const section = svg.closest('section');
             if (!section) return;
